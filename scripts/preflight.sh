@@ -2,6 +2,8 @@
 # Checks files, credentials and that only arm A sees Sourcegraph tools.
 # usage: ./preflight.sh   (run from the folder that contains eval/)
 bad=0
+# Deep Search cannot write an empty JSON object, so arm B's config is created here.
+[ -f eval/mcp-B.json ] || echo '{"mcpServers":{}}' > eval/mcp-B.json
 for f in agent-tasks.json grader-truth.csv eval-tasks.csv mcp-A.json mcp-B.json; do
   [ -f "eval/$f" ] || { echo "FAIL: eval/$f missing"; bad=1; }
 done

@@ -4,7 +4,7 @@ Mine code-retrieval tasks from your own repositories with Sourcegraph Deep Searc
 
 This repo has two parts:
 
-- `skills/eval-task-miner/SKILL.md` is a Deep Search skill. It finds tasks whose answer is a set of files spread across a codebase, verifies the answer keys, and writes six files you download.
+- `skills/eval-task-miner/SKILL.md` is a Deep Search skill. It finds tasks whose answer is a set of files spread across a codebase, verifies the answer keys, and writes five files you download.
 - `scripts/` runs those tasks with the Claude Code CLI in two arms and reports accuracy, time, tokens and cost for each arm.
 
 ## 1. Add the skill to Deep Search
@@ -20,7 +20,7 @@ Ask Deep Search, for example:
 
 > Use the eval-task-miner skill to mine 5 tasks from github.com/my-org/my-repo.
 
-It replies with a summary table, links to six files, and a numbered "Do this next" list:
+It replies with a summary table, links to five files, and a numbered "Do this next" list:
 
 | File | Who reads it |
 |---|---|
@@ -29,13 +29,13 @@ It replies with a summary table, links to six files, and a numbered "Do this nex
 | `grader-details.json` | You. Evidence for every answer file, rejected candidates. |
 | `eval-tasks.csv` | `aggregate.py` and you. Tier and difficulty metrics per task. |
 | `mcp-A.json` | Arm A. Sourcegraph MCP server config. |
-| `mcp-B.json` | Arm B. No MCP servers. |
+| `mcp-B.json` | Arm B. No MCP servers. Created by `run.sh` and `preflight.sh`, not downloaded. |
 
 ## 3. Run the A/B test
 
 You need `git`, `jq`, `python3` and the [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code).
 
-1. Put the six downloaded files in a folder named `eval/`, outside any repo checkout.
+1. Put the five downloaded files in a folder named `eval/`, outside any repo checkout.
 2. In the folder that contains `eval/`, get the scripts:
 
    ```bash
