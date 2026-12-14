@@ -71,7 +71,7 @@ You need `git`, `jq`, `python3` and the [Claude Code CLI](https://docs.anthropic
 
 8. Report: `python3 aggregate.py results`. Every run is also in `results/runs.csv`.
 
-Each trial runs in a fresh git worktree at the pinned commit. Arm A gets the Sourcegraph MCP server plus local tools; arm B gets local tools only. The agent never measures itself: time, tokens and cost come from the `result` line of each run's stream-json output.
+Each trial runs in a fresh git worktree at the pinned commit. Arm A gets the Sourcegraph MCP server plus local tools, with the Deep Search tools blocked, because Deep Search does its work on the Sourcegraph side and its tokens and cost would not appear in arm A's numbers. Arm B gets local tools only and runs without `SRC_ACCESS_TOKEN` and `SRC_ENDPOINT`, so it cannot reach Sourcegraph through the `src` CLI either. Both arms use `--permission-mode acceptEdits`, which can deny some shell commands, such as pipelines; check the `.jsonl` files for repeated denials if an arm runs out of turns. The agent never measures itself: time, tokens and cost come from the `result` line of each run's stream-json output.
 
 ## How to read the report
 
@@ -102,6 +102,7 @@ run.sh or aggregate.py. Do not retry failed runs. Tell me and wait.
 
 ## Caveats
 
-- Answer keys come from search plus reading files, not from a compiler, so they can miss files.
+- Answer keys come from search plus reading files, not from a compiler, so they can miss files. The BUILD step follows names the way each language resolves them and rejects candidates whose reference chain is too broad to trace, rather than shipping a partial key.
+- Tasks mined with a version of the skill from before December 14, 2026 can have junk answer keys built from comments and help text. Re-mine them with the current `SKILL.md`.
 - Tiers measure how well a single grep finds the answer, not how hard the task is for an agent.
 - The scripts target the Claude Code CLI. Other agents need their own `run.sh`.

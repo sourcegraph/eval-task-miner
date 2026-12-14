@@ -13,9 +13,16 @@ jq -c --arg only "$ONLY" '.[] | select($only=="" or .id==$only)' eval/agent-task
       run="$ROOT/$OUT/$arm-$id-$n"
       d=$(mktemp -d)
       git -C "$BASE" worktree add -q --detach "$d" "$sha" || { echo "worktree failed: $run"; continue; }
+      if [ "$arm" = A ]; then
+        # Deep Search runs on the Sourcegraph side, so its tokens and cost would not show up in arm A's numbers.
+        envcmd=(env); extra=(--disallowedTools mcp__sourcegraph__deepsearch mcp__sourcegraph__deepsearch_read mcp__sourcegraph__deepsearch_list)
+      else
+        # Keep arm B off Sourcegraph entirely, including the src CLI that repo skills may suggest.
+        envcmd=(env -u SRC_ACCESS_TOKEN -u SRC_ENDPOINT); extra=()
+      fi
       start=$(date +%s)
-      ( cd "$d" && claude -p "$prompt" \
-          --strict-mcp-config --mcp-config "$ROOT/eval/mcp-$arm.json" \
+      ( cd "$d" && "${envcmd[@]}" claude -p "$prompt" \
+          --strict-mcp-config --mcp-config "$ROOT/eval/mcp-$arm.json" ${extra[@]+"${extra[@]}"} \
           --permission-mode acceptEdits --max-turns "$MAX_TURNS" \
           --output-format stream-json --verbose \
           < /dev/null > "$run.jsonl" 2> "$run.stderr" )
