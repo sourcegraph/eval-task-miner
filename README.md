@@ -1,0 +1,107 @@
+# eval-task-miner
+
+Mine code-retrieval tasks from your own repositories with Sourcegraph Deep Search, then A/B test a coding agent with and without the Sourcegraph MCP server on them.
+
+This repo has two parts:
+
+- `skills/eval-task-miner/SKILL.md` is a Deep Search skill. It finds tasks whose answer is a set of files spread across a codebase, verifies the answer keys, and writes six files you download.
+- `scripts/` runs those tasks with the Claude Code CLI in two arms and reports accuracy, time, tokens and cost for each arm.
+
+## 1. Add the skill to Deep Search
+
+Pick one of these:
+
+- **Inline:** go to **User settings → Deep Search → Agents** (or **Administration → Deep Search → Agents** to add it for everyone) and click **Add skill**. Copy `name` and `description` from the frontmatter of `SKILL.md` into their fields, and paste everything below the frontmatter into **Content**.
+- **From a repo:** if this repo (or a fork) is indexed by your Sourcegraph instance, add it as a skill source on the same page. Deep Search picks up `skills/eval-task-miner/SKILL.md`.
+
+## 2. Mine tasks
+
+Ask Deep Search, for example:
+
+> Use the eval-task-miner skill to mine 5 tasks from github.com/my-org/my-repo.
+
+It replies with a summary table, links to six files, and a numbered "Do this next" list:
+
+| File | Who reads it |
+|---|---|
+| `agent-tasks.json` | The agent under test. Task prompts only, no answers. |
+| `grader-truth.csv` | `aggregate.py`. The answer key. |
+| `grader-details.json` | You. Evidence for every answer file, rejected candidates. |
+| `eval-tasks.csv` | `aggregate.py` and you. Tier and difficulty metrics per task. |
+| `mcp-A.json` | Arm A. Sourcegraph MCP server config. |
+| `mcp-B.json` | Arm B. No MCP servers. |
+
+## 3. Run the A/B test
+
+You need `git`, `jq`, `python3` and the [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code).
+
+1. Put the six downloaded files in a folder named `eval/`, outside any repo checkout.
+2. In the folder that contains `eval/`, get the scripts:
+
+   ```bash
+   git clone --depth 1 https://github.com/sourcegraph/eval-task-miner harness
+   cp harness/scripts/* . && chmod +x run.sh preflight.sh
+   ```
+
+3. Clone the repo under test once: `git clone <clone_url from agent-tasks.json> base`.
+4. Set credentials. Claude Code should use its own login, not a stale API key:
+
+   ```bash
+   unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
+   export SRC_ACCESS_TOKEN=<your Sourcegraph access token>
+   ```
+
+5. Run `./preflight.sh`. The last line must be `PREFLIGHT PASSED`.
+6. Smoke test one task, one trial per arm:
+
+   ```bash
+   BASE=base ONLY=<first task id> TRIALS=1 OUT=results-smoke ./run.sh
+   python3 aggregate.py results-smoke
+   ```
+
+   Expect 2 runs, `fail` = 0, and `mcp` above 0 for arm A. If not, read `results-smoke/*.stderr` and the `.jsonl` files.
+
+7. Full run, in the background:
+
+   ```bash
+   BASE=base TRIALS=3 MAX_TURNS=40 nohup ./run.sh > run.log 2>&1 &
+   ```
+
+   Follow it with `tail -f run.log`. It is done when `pgrep -f run.sh` prints nothing.
+
+8. Report: `python3 aggregate.py results`. Every run is also in `results/runs.csv`.
+
+Each trial runs in a fresh git worktree at the pinned commit. Arm A gets the Sourcegraph MCP server plus local tools; arm B gets local tools only. The agent never measures itself: time, tokens and cost come from the `result` line of each run's stream-json output.
+
+## How to read the report
+
+- Compare accuracy, time, tokens and cost together. Equal F1 with fewer turns, tokens or seconds in arm A is still a result.
+- `fail` counts runs with no answer or no result line; they are left out of the means. `capd` counts runs that ended with something other than `success`, such as `error_max_turns`. If many runs hit the cap, raise `MAX_TURNS` for both arms and run again.
+- Arm A runs with 0 MCP calls are adoption failures, not measurements of MCP.
+- Read the EXTRA FILES section first. A file that every trial returns but the answer key lacks often means the key is incomplete.
+- If every task is medium or control tier and both arms are within about 0.05 F1, the tasks cannot tell the arms apart. That is not evidence that MCP does not help.
+- Three tasks with three trials is a pilot. For a real comparison, mine at least 5 tasks including hard ones, or keep only tasks where arm B scores below about 0.7.
+
+## Optional: let Claude drive the run
+
+Open a separate interactive Claude Code session in the folder that contains `eval/` and paste:
+
+```text
+You are the orchestrator for an A/B eval. Do not solve any task yourself.
+1. Run ./preflight.sh. If it does not end with PREFLIGHT PASSED, stop and tell me.
+2. Start the run in the background: BASE=base TRIALS=3 MAX_TURNS=40 nohup ./run.sh > run.log 2>&1 &
+   Never run it in the foreground; your Bash tool will time out.
+3. Every few minutes run: tail -n 5 run.log; ls results | wc -l. Continue until pgrep -f run.sh prints nothing.
+4. Run python3 aggregate.py results.
+5. Report using only the aggregator output: the tables, the WARNINGS and EXTRA FILES sections,
+   and one plain paragraph of interpretation. If both arms are within about 0.05 F1 and no tier
+   is hard, say the tasks cannot tell the arms apart. Do not say MCP does not help.
+Rules: do not read or edit anything in eval/ other than by running the scripts. Do not edit
+run.sh or aggregate.py. Do not retry failed runs. Tell me and wait.
+```
+
+## Caveats
+
+- Answer keys come from search plus reading files, not from a compiler, so they can miss files.
+- Tiers measure how well a single grep finds the answer, not how hard the task is for an agent.
+- The scripts target the Claude Code CLI. Other agents need their own `run.sh`.
