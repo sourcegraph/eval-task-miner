@@ -5,7 +5,7 @@ description: Mine N code-retrieval eval tasks from the user's Sourcegraph-indexe
 
 # eval-task-miner
 
-Goal: N tasks (default 3-5) whose answer is a SET OF FILE PATHS spread across a codebase. Difficulty varies on purpose. Label it, do not filter on it. The A/B run decides which tiers Sourcegraph helps.
+Goal: N tasks (default 3-5) whose answer is a SET OF FILE PATHS spread across a codebase, and that a single grep cannot solve. A task qualifies when it is hard tier (the best single search scores F1 <= 0.5 against its answer), or medium tier with a behavior prompt, which describes the code by what it does so there is no name to grep for. Control tasks never qualify. Medium tasks with named prompts qualify only if the user asks for them.
 
 This run only MINES tasks. It cannot run Claude, so it cannot measure tokens, time or accuracy. The runner scripts live in github.com/sourcegraph/eval-task-miner. Never print or rewrite them; link to them.
 
@@ -20,21 +20,19 @@ Repos or search context, N, optional exclude paths, taken from the request. If n
 ## Steps
 1. PIN each repo to a full 40-char SHA (latest commit on the default branch, from `commit_search` with count 1).
 2. CHECKPOINT: run the CHECKPOINT template once, with `MCP_URL` set to this instance's base URL plus `/.api/mcp`. It writes `mcp-A` and empty versions of the other output files, so a failed run still leaves files behind.
-3. DISCOVER: run the DISCOVER template once per repo. It lists config and env keys read in code, which become key-trace candidates (family A).
-4. BUILD: run the BUILD template with up to 2 candidates per call, top of the discovery list first. Each candidate needs a unique `id` (`<family>-<repo-short>-<NNN>`, lowercase `[a-z0-9-]`), the `seed` (the key or identifier, at least 8 characters, letters, digits and `_` only) and a `subject` that names it for the task prompt, such as "the environment variable `SRC_LOG_LEVEL`". The template returns one line per candidate with VALID or invalid, its tier, metrics and the path of its `_tmp_task-<id>` file. Keep every returned path.
-5. Repeat BUILD until N candidates are VALID, or 15 candidates are built, or 14 evaluator calls are used. Most candidates are rejected quickly (too broad, or too few files); that is expected, so keep going down the list. A candidate reported as "not built" or "ran out of time" goes into the next call.
-6. FALLBACK, only if fewer than N are valid after the discovery list is used up: pick seeds from family B or C below with one short search script of your own, then build them with the same BUILD template. Seeds must still be distinctive identifiers of at least 8 characters, never common words.
-   - B. wrapper-chain: an exported function or variable in a shared package that others reach through aliases or thin wrappers. Subject example: "the function `ResolveRepoRevision`".
-   - C. cross-artifact: a GraphQL field, proto RPC or message, or metric name that appears in more than one language or layer, in exactly one schema or proto file. Subject example: "the GraphQL field `viewerCanAdminister`".
-7. EMIT: run the EMIT template with N, the number of candidates screened (keys considered from discovery plus fallback seeds), and every `_tmp_task` path from the BUILD calls, valid or not. It picks the best N valid tasks (lowest grep F1 first, one per seed), writes the task prompts, runs the leak check and writes the four final files.
+3. DISCOVER: run the DISCOVER template once per repo. It returns three candidate lists: A. key-trace (environment variables read in code), B. wrapper-chain (functions this repo defines that other code wraps or aliases), C. cross-artifact (GraphQL fields and proto messages or RPCs defined in one schema file).
+4. BUILD: run the BUILD template with up to 2 candidates per call. Alternate families A, B, C, top of each list first, and skip a family whose list is empty. Each candidate needs a unique `id` (`<family>-<repo-short>-<NNN>`, lowercase `[a-z0-9-]`), its `family` (`key-trace`, `wrapper-chain` or `cross-artifact`), the `seed` exactly as listed, and a `subject` that names it, such as "the environment variable `SRC_LOG_LEVEL`", "the function `ResolveRepoRevision`" or "the GraphQL field `viewerCanAdminister`". The template returns one line per candidate with VALID or invalid, its tier, metrics and the path of its `_tmp_task-<id>` file, and for VALID candidates the lines where the seed is used ("starts at") and the names it is used through. Keep every returned path.
+5. Repeat BUILD until N candidates are VALID at hard or medium tier, or 20 candidates are built, or 16 evaluator calls are used. Most candidates are rejected quickly (too broad, ambiguous, or too few files); that is expected, so keep going down the lists. If one family keeps failing in a repo, favor the others. A candidate reported as "not built" or "ran out of time" goes into the next call.
+6. BEHAVIOR: for each VALID hard or medium candidate, write one noun phrase that describes its subject by what the code does, without naming it. Work from the "starts at" lines; read one of those files with `read_file` only if they are not enough. Start with the kind of thing, as the subject does: "the environment variable that ...", "the function that ...", "the GraphQL field that ...". The phrase must point to exactly one thing in the repo, and must not contain backticks, the seed, most of the seed's words (for `SRC_LOG_LEVEL`, not both "log" and "level"), a name from "used through", or a file path. Example for `GOOGLE_CLOUD_PROJECT`: "the environment variable that tells managed services which cloud account their telemetry and storage belong to".
+7. EMIT: run the EMIT template with N, the number of candidates screened (entries considered from the discovery lists), every `_tmp_task` path from the BUILD calls (valid or not), and `behavior` mapping each id from step 6 to its phrase. Leave `tiers = "hard"` unless the user asked for medium tasks with named prompts. EMIT picks the best N qualifying tasks (lowest grep F1 first, one per seed), writes the task prompts, runs the leak checks and writes the four final files. If it reports that a behavior phrase leaks, rewrite that phrase and run EMIT again.
 
 ## Stopping rules
 - Do not stop below N while discovered candidates remain unbuilt and budget remains.
-- Never report 0 tasks if any built candidate was VALID.
-- Report fewer than N only after at least 15 candidates were built, and say how many were invalid and why.
+- Never report 0 tasks if any built candidate qualified.
+- Report fewer than N only after 20 candidates were built or every discovery list was used up, and say how many were invalid and why.
 
 ## What the BUILD template measures
-Round 0 is every code file that uses the seed: for key-trace, the key as a whole quoted string (as in `Getenv("KEY")` or `const X = "KEY"`) or after `.env.`; comments, help text and docs never count. Round 1 adds files that reference the function, method, variable, constant or type defined around each seed use. Round 2 does the same for every round 1 match. References are searched the way the language resolves names: Go in the same package or, for exported names, in importing files as `pkg.Name` (or `.Name` for methods); TypeScript/JavaScript in files whose import resolves to the defining module; Python in files that mention the module. A file's hop is the round it first appears in. Tests, mocks, fixtures, examples, stories, generated and vendored code, docs, dev tooling and non-code files are excluded. The template never ships a partial answer: if the seed is used in more than 40 files, a name is used in more than 60, a round has more than 60 files to follow or finds more than 10 definitions to follow, or the answer passes 40 files, the candidate is rejected as too broad. A candidate is VALID with 4-40 files, 2 or more top-two-level directories, and at least 40% of files at hop 1 or 2. Its tier comes from the best F1 any single search (including a plain grep for each name) achieves against the answer: hard (<= 0.5), medium (0.5-0.85), control (> 0.85).
+Round 0 is every code file that uses the seed: for key-trace, the key as a whole quoted string (as in `Getenv("KEY")` or `const X = "KEY"`) or after `.env.`; for the other families, the seed as a whole word, where a cross-artifact seed also matches with its first letter capitalized the other way (a GraphQL field and its Go resolver). Comments, help text and docs never count. A seed defined more than once in code, such as the same method on two types, is rejected as ambiguous. Round 1 adds files that reference the function, method, variable, constant or type defined around each seed use; inside a Go struct or interface, that is the field or method, not the type. Round 2 does the same for every round 1 match. References are searched the way the language resolves names: Go in the same package or, for exported names, in importing files as `pkg.Name` (or `.Name` for methods); TypeScript/JavaScript in files whose import resolves to the defining module; Python in files that mention the module. A file in the same Go package that only defines a method of the same name on another type does not count. A file's hop is the round it first appears in. Tests, test utilities, mocks, fixtures, examples, stories, generated code (including protobuf, Connect and GraphQL codegen output), vendored code, docs, dev tooling and non-code files are excluded. The template never ships a partial answer: if the seed is used in more than 40 files, a name is used in more than 60, a round has more than 60 files to follow or finds more than 10 definitions to follow, or the answer passes 40 files, the candidate is rejected as too broad. A candidate is VALID with 4-40 files, 2 or more top-two-level directories, and at least 40% of files at hop 1 or 2. Its tier comes from the best F1 any single search (including a plain grep for each name) achieves against the answer: hard (<= 0.5), medium (0.5-0.85), control (> 0.85). Tiers assume the searcher knows the seed, so a behavior prompt makes a task harder than its tier says.
 
 ## Output files
 Exactly five, written by the templates: `agent-tasks.json` (the only file the agent under test sees), `grader-truth.csv`, `grader-details.json`, `eval-tasks.csv`, `mcp-A.json`. The runner scripts create `mcp-B.json` themselves.
@@ -44,8 +42,8 @@ The reader may never have seen this conversation. Keep it short and plain.
 
 ### Part 1. Result summary
 - Paste the table EMIT returned, starting with "Delivered N of requested."
-- Candidates screened, built, valid, and the main reasons for invalid ones. Say which tiers are missing (for example "no hard task").
-- Caveats: truth sets are search-derived, not compiler-verified; tiers measure single-grep difficulty, not agent difficulty.
+- Candidates screened, built, valid, and the main reasons for invalid ones. Say which families and tiers are missing (for example "no hard task").
+- Caveats: truth sets are search-derived, not compiler-verified; tiers measure single-grep difficulty with the seed known, so behavior prompts are harder than their tier says.
 - Links to the five files. Never print truth paths or file contents.
 
 ### Part 2. Do this next (print this numbered list, filled in with real task ids and clone URLs)
@@ -85,27 +83,134 @@ return "checkpoint written: " .. table.concat(out, ", ")
 local search = require("search")
 local CONFIG = {repo = "github.com/OWNER/REPO", sha = "FULL_40_CHAR_SHA"}
 -- ===== Do not edit below this line. =====
-local READS = [[(Getenv|getenv|LookupEnv|environ\.get|environ\[|process\.env\.|env\.(Get|MustGet)\w*\()\W{0,3}[A-Z][A-Z0-9_]{7,}]]
-local q = READS .. " repo:^" .. (CONFIG.repo:gsub("%.", "\\.")) .. "$ rev:" .. CONFIG.sha .. " count:all case:yes"
-local files, keys = {}, {}
-local st = search.regex(q, function(m)
-  if ("/" .. m.path):find("/tests?/") or m.path:find("_test%.") or m.path:find("%.test%.") then return end
-  for _, c in ipairs(m.chunks or {}) do
-    for k in c.content:gmatch("[^%w_]([%u][%u%d_]+)") do
-      if #k >= 8 then
-        if not files[k] then files[k] = {}; keys[#keys + 1] = k end
-        files[k][m.path] = true
+local REPO_Q = " repo:^" .. (CONFIG.repo:gsub("%.", "\\.")) .. "$ rev:" .. CONFIG.sha .. " count:all case:yes"
+local SKIP = {"_test%.", "%.test%.", "%.spec%.", "%.stories%.", "/tests?/", "/[%w_]*testutils?/", "/[%w_]*testing/", "/[%w_]*testhelpers?/", "/__tests__/", "/__mocks__/", "/mocks?/",
+  "/fixtures?/", "/examples?/", "/vendor/", "/node_modules/", "/third[-_]party/", "/generated/", "%.pb%.go$",
+  "_gen%.go$", "%.gen%.", "%.generated%.", "%.connect%.go$", "_pb%.[jt]sx?$", "graphql%-operations%.", "/[%w_]*gen/",
+  "/docs?/", "/dev/"}
+local STD = {}
+for w in ("context errors fmt strings strconv time json http os filepath path sync atomic sort slices maps bytes io " ..
+  "ioutil bufio url log slog sql reflect regexp math rand utf8 exec runtime signal tls net template base64 hex sha256 " ..
+  "md5 hmac cmp unicode testing require assert"):gmatch("%S+") do STD[w] = true end
+local partial = false
+local function skipped(p)
+  local s = "/" .. p
+  for _, pat in ipairs(SKIP) do if s:find(pat) then return true end end
+  return false
+end
+-- Runs one search and returns the names extract() finds on matched lines, with the files each name appears in.
+local function collect(query, extract, into)
+  into = into or {names = {}, files = {}}
+  local st = search.regex(query .. REPO_Q, function(m)
+    if skipped(m.path) then return end
+    for _, c in ipairs(m.chunks or {}) do
+      for l in (c.content .. "\n"):gmatch("([^\n]*)\n") do
+        for _, k in ipairs(extract(l)) do
+          if #k >= 8 then
+            if not into.files[k] then into.files[k] = {}; into.names[#into.names + 1] = k end
+            into.files[k][m.path] = true
+          end
+        end
       end
     end
-  end
+  end)
+  if st.limitHit or st.incomplete then partial = true end
+  return into
+end
+local function count(t) local n = 0 for _ in pairs(t) do n = n + 1 end return n end
+local function ranked(c, max, keep)
+  local out = {}
+  for _, k in ipairs(c.names) do if not keep or keep(k) then out[#out + 1] = k end end
+  table.sort(out, function(a, b)
+    local x, y = count(c.files[a]), count(c.files[b])
+    if x ~= y then return x > y end
+    return a < b
+  end)
+  while #out > max do table.remove(out) end
+  return out
+end
+
+-- A. key-trace: environment variables read in code.
+local READS = [[(Getenv|getenv|LookupEnv|environ\.get|environ\[|process\.env\.|env\.(Get|MustGet)\w*\()\W{0,3}[A-Z][A-Z0-9_]{7,}]]
+local a = collect(READS, function(l)
+  local out = {}
+  for k in l:gmatch("[^%w_]([%u][%u%d_]+)") do out[#out + 1] = k end
+  return out
 end)
-local n = {}
-for _, k in ipairs(keys) do local c = 0 for _ in pairs(files[k]) do c = c + 1 end n[k] = c end
-table.sort(keys, function(a, b) if n[a] ~= n[b] then return n[a] > n[b] end return a < b end)
-local out = {}
-for i = 1, math.min(#keys, 30) do out[i] = keys[i] .. " (" .. n[keys[i]] .. " reading files)" end
-return #keys .. " keys found" .. ((st.limitHit or st.incomplete) and " (search hit a limit; list is partial)" or "") ..
-  ". Build candidates from this list, top first:\n" .. table.concat(out, "\n")
+local keys = ranked(a, 15)
+
+-- B. wrapper-chain: exported functions this repo defines that other code wraps (returns its result) or aliases.
+local b = collect([[return\s+[a-z]\w*\.[A-Z]\w{7,}\( file:\.go$]], function(l)
+  local q, n = l:match("return%s+([%l][%w_]*)%.([%u][%w_]*)%(")
+  return (q and not STD[q]) and {n} or {}
+end)
+collect([[^\s*(var\s+)?[A-Z]\w*\s*=\s*[a-z]\w*\.[A-Z]\w{7,}\s*$ file:\.go$]], function(l)
+  local q, n = l:match("=%s*([%l][%w_]*)%.([%u][%w_]*)%s*$")
+  return (q and not STD[q]) and {n} or {}
+end, b)
+collect([[^export\s*(\{[^}]+\}\s*from|const\s+\w+\s*=\s*[\w$.]+;?\s*$) file:\.(tsx?|jsx?|mjs)$]], function(l)
+  local out, inner = {}, l:match("^export%s*{(.-)}")
+  if inner then
+    for part in inner:gmatch("[^,]+") do
+      local n = part:match("^%s*([%a_$][%w_$]*)")
+      if n and n ~= "type" then out[#out + 1] = n end
+    end
+  else
+    out[1] = l:match("=%s*[%w_$.]-([%a_$][%w_$]*)%s*;?%s*$")
+  end
+  return out
+end, b)
+-- Keep names defined exactly once in this repo's code, so the seed is unambiguous and not from a dependency.
+-- Names wrapped by more than 8 files are shared helpers whose answer would be too broad.
+local function mid(k) return count(b.files[k]) >= 2 and count(b.files[k]) <= 8 end
+local top = ranked(b, 40, mid)
+local defined = {}
+if #top > 0 then
+  local alt = table.concat(top, "|")
+  local d = {names = {}, files = {}}
+  collect("^func\\s+(\\([^\\x29]*\\)\\s*)?(" .. alt .. ")\\( file:\\.go$", function(l)
+    return {l:match("^func%s*%b()%s*([%w_]+)") or l:match("^func%s+([%w_]+)")}
+  end, d)
+  collect("^export\\s+(default\\s+)?(async\\s+)?(function\\*?|const|class|let)\\s+(" .. alt .. ")\\b file:\\.(tsx?|jsx?|mjs)$",
+    function(l)
+      local s = l
+      for _, kw in ipairs({"export", "default", "async", "function%s*%*?", "const", "class", "let"}) do
+        s = s:gsub("^" .. kw .. "%s+", "", 1)
+      end
+      return {s:match("^([%a_$][%w_$]*)")}
+    end, d)
+  for k, f in pairs(d.files) do
+    local lines = 0
+    for _ in pairs(f) do lines = lines + 1 end
+    if lines == 1 then defined[k] = true end
+  end
+end
+local wrapped = ranked(b, 15, function(k) return defined[k] end)
+
+-- C. cross-artifact: GraphQL fields and proto messages or RPCs, defined in one schema file and used in code.
+local c = collect([[^\s*(rpc|message|service|enum)\s+[A-Z]\w{7,} file:\.proto$]], function(l)
+  return {l:match("^%s*%a+%s+([%u][%w_]*)")}
+end)
+collect([[^\s+[a-z]\w{7,}\s*(\(|:) file:\.(graphql|graphqls|gql)$]], function(l)
+  return {l:match("^%s+([%l][%w_]*)%s*[(:]")}
+end, c)
+local schema = {}
+for _, k in ipairs(c.names) do if count(c.files[k]) == 1 then schema[#schema + 1] = k end end
+table.sort(schema, function(x, y) if #x ~= #y then return #x > #y end return x < y end)
+while #schema > 15 do table.remove(schema) end
+
+local out = {"Searches hit a limit: " .. (partial and "yes, lists are partial" or "no"), "",
+  "A. key-trace (subject: the environment variable KEY):"}
+for _, k in ipairs(keys) do out[#out + 1] = "  " .. k .. " (" .. count(a.files[k]) .. " reading files)" end
+out[#out + 1] = "B. wrapper-chain (subject: the function Name):"
+for _, k in ipairs(wrapped) do out[#out + 1] = "  " .. k .. " (" .. count(b.files[k]) .. " wrapping or aliasing files)" end
+out[#out + 1] = "C. cross-artifact (subject: the GraphQL field name, or the proto message or RPC Name):"
+for _, k in ipairs(schema) do
+  local p = next(c.files[k])
+  out[#out + 1] = "  " .. k .. " (" .. (p:find("%.proto$") and "proto" or "GraphQL") .. ", " .. p .. ")"
+end
+out[#out + 1] = "Build candidates from all three lists, alternating A, B, C, top of each list first."
+return table.concat(out, "\n")
 ```
 
 ### BUILD
@@ -116,7 +221,7 @@ local CONFIG = {
   repo = "github.com/OWNER/REPO",
   sha = "FULL_40_CHAR_SHA",
   exclude = {}, -- extra Lua path patterns to leave out, such as "/internal/legacy/"
-  candidates = { -- at most 2 per call
+  candidates = { -- at most 2 per call; family is "key-trace", "wrapper-chain" or "cross-artifact"
     {id = "key-trace-repo-001", family = "key-trace", seed = "SOME_ENV_KEY", subject = "the environment variable `SOME_ENV_KEY`"},
   },
 }
@@ -124,9 +229,11 @@ local CONFIG = {
 local T0, NSEARCH = os.time(), 0
 local MAX_FILES, MAX_HITS, MAX_NAMES = 40, 60, 10
 local EXCLUDE = {"_test%.go$", "%.test%.[jt]sx?$", "%.spec%.[jt]sx?$", "_test%.py$", "/test_[^/]*%.py$", "Tests?%.java$",
-  "%.stories%.", "%.story%.", "/test[%w_]*/", "/[%w_]*test/", "/__tests__/", "/__mocks__/", "/mocks?/",
+  "%.stories%.", "%.story%.", "/test[%w_]*/", "/[%w_]*test/", "/[%w_]*testutils?/", "/[%w_]*testing/",
+  "/[%w_]*testhelpers?/", "/__tests__/", "/__mocks__/", "/mocks?/",
   "/mock_", "_mock%.", "/fixtures?/", "/examples?/", "/vendor/", "/node_modules/", "/third[-_]party/", "/generated/",
-  "%.pb%.go$", "_gen%.go$", "%.gen%.", "%.generated%.", "/docs?/", "/dev/"}
+  "%.pb%.go$", "_gen%.go$", "%.gen%.", "%.generated%.", "%.connect%.go$", "_pb%.[jt]sx?$", "graphql%-operations%.",
+  "/[%w_]*gen/", "/docs?/", "/dev/"}
 local LANG = {go = "go", py = "py", ts = "js", tsx = "js", js = "js", jsx = "js", mjs = "js", svelte = "js",
   java = "java", kt = "java", scala = "java", cs = "java", graphql = "schema", proto = "schema"}
 local FILE_RE = {go = "\\.go$", py = "\\.py$", js = "\\.(tsx?|jsx?|mjs|svelte)$", java = "\\.(java|kt|scala|cs)$"}
@@ -155,25 +262,29 @@ local function is_comment(l)
   local t = l:match("^%s*(.-)$")
   return t:find("^//") or t:find("^#") or t:find("^%*") or t:find("^/%*") or t:find("^<!%-%-") or t:find("^%-%-")
 end
--- Lines of match m that contain word as a whole word outside comments (for key-trace seeds, as a whole quoted
--- literal or after .env.).
-local function code_lines(m, word, literal)
+-- Lines of match m that contain one of words as a whole word outside comments (for key-trace seeds, as a whole
+-- quoted literal or after .env.).
+local function code_lines(m, words, literal)
+  if type(words) == "string" then words = {words} end
   local out = {}
   for _, c in ipairs(m.chunks or {}) do
     local n = c.startLine
     for l in (c.content .. "\n"):gmatch("([^\n]*)\n") do
       if not is_comment(l) then
-        local from, ok = 1, false
-        while not ok do
-          local s, e = l:find(word, from, true)
-          if not s then break end
-          local before, after = l:sub(s - 1, s - 1), l:sub(e + 1, e + 1)
-          if literal then
-            ok = (before:find("[\"'\96]") and after:find("[\"'\96=:]")) or l:sub(1, s - 1):find("%.env%.$")
-          else
-            ok = not before:find("[%w_]") and not after:find("[%w_]")
+        local ok = false
+        for _, word in ipairs(words) do
+          local from = 1
+          while not ok do
+            local s, e = l:find(word, from, true)
+            if not s then break end
+            local before, after = l:sub(s - 1, s - 1), l:sub(e + 1, e + 1)
+            if literal then
+              ok = (before:find("[\"'\96]") and after:find("[\"'\96=:]")) or l:sub(1, s - 1):find("%.env%.$")
+            else
+              ok = not before:find("[%w_]") and not after:find("[%w_]")
+            end
+            from = e + 1
           end
-          from = e + 1
         end
         if ok then out[#out + 1] = {n = n, text = l} end
       end
@@ -210,20 +321,25 @@ local function enclosing(path, e)
   for _, hl in ipairs(e.lines) do
     local h = hl.n - start + 1
     for i = h, 1, -1 do
-      local l, found, stop = lines[i] or "", nil, false
-      -- Go: inside a var/const block the definition is the hit line's own name; a closing brace means top level.
-      if lg == "go" and l:find("^[%w]+%s*%(%s*$") then
-        local n = (lines[h] or ""):match("^%s*([%a_][%w_]*)")
-        if good(n) then found = n end
-        stop = true
+      local l, found, defline = lines[i] or "", nil, nil
+      local hit = lines[h] or ""
+      if lg == "go" and i < h and (l:find("^[%w]+%s*%(%s*$") or l:find("^type%s+[%w_]+[^{]*%sstruct%s*{") or
+          l:find("^type%s+[%w_]+[^{]*%sinterface%s*{")) then
+        -- Go: inside a var/const block the definition is the hit line's own name, and inside a struct or
+        -- interface it is the field or method on the hit line, not the type. Members are referenced as .Name.
+        local n = hit:match("^%s+([%a_][%w_]*)")
+        if not good(n) then break end
+        found = n
+        defline = l:find("^type") and ("member " .. hit:gsub("^%s+", "")) or (l:match("^%w+") .. " " .. hit:gsub("^%s+", ""))
       end
-      if lg == "go" and i < h and l:find("^[})]") then break end
-      for _, pat in ipairs((found or stop) and {} or DEF[lg]) do
-        local n = l:match(pat)
-        if good(n) then found = n; break end
+      if lg == "go" and i < h and not found and l:find("^[})]") then break end
+      if not found then
+        for _, pat in ipairs(DEF[lg]) do
+          local n = l:match(pat)
+          if good(n) then found, defline = n, l; break end
+        end
       end
-      if found then names[found] = stop and (lines[h] or "") or l; break end
-      if stop then break end
+      if found then names[found] = defline; break end
     end
   end
   return names
@@ -250,7 +366,7 @@ local function queries_for(name, path, defline, repo)
   if lg == "go" then
     local qs = {w .. " " .. (dir and ("file:^" .. esc(dir) .. "/[^/]+\\.go$") or "file:^[^/]+\\.go$")}
     if dir and name:find("^%u") then
-      local ref = defline:find("^func%s*%(") and ("\\." .. name .. "\\b") or ("\\b" .. go_package(path, repo) .. "\\." .. name .. "\\b")
+      local ref = (defline:find("^func%s*%(") or defline:find("^member ")) and ("\\." .. name .. "\\b") or ("\\b" .. go_package(path, repo) .. "\\." .. name .. "\\b")
       qs[2] = ref .. " file:\\.go$ file:has.content(/" .. esc(dir) .. "\\x22)"
     end
     return qs
@@ -279,10 +395,14 @@ local function resolve(from, spec)
 end
 local function wrong_target(p, e, d)
   local lg = lang_of(d.path)
-  if p == d.path or lg == "go" then return false end
+  if p == d.path then return false end
+  -- Go: a file in the same package whose only matches define the same name (a method on another type).
+  local defs = 0
   for _, l in ipairs(e.lines) do
-    for _, pat in ipairs(DEF[lg] or {}) do if l.text:match(pat) == d.name then return true end end
+    for _, pat in ipairs(DEF[lg] or {}) do if l.text:match(pat) == d.name then defs = defs + 1; break end end
   end
+  if lg == "go" then return defs == #e.lines end
+  if defs > 0 then return true end
   if lg ~= "js" then return false end
   local mod = d.path:gsub("%.%w+$", "")
   local moddir = mod:gsub("/index$", "")
@@ -306,11 +426,33 @@ local function build(c)
   local function reject(msg) rec.reasons[#rec.reasons + 1] = msg; return rec end
   local truth, qsets = {}, {}
   local literal = c.family == "key-trace"
-  local seed_q = literal and ("[\"'\\x60]" .. c.seed .. "[\"'\\x60=:]|\\.env\\." .. c.seed .. "\\b") or ("\\b" .. c.seed .. "\\b")
-  local h0, raw0, bad = files_for(seed_q, c.seed, literal)
+  -- Schema names are often capitalized differently in code, such as a GraphQL field and its Go resolver.
+  local alts, words = {[c.seed] = true}, {c.seed}
+  local seed_q = "\\b" .. c.seed .. "\\b"
+  if literal then
+    seed_q = "[\"'\\x60]" .. c.seed .. "[\"'\\x60=:]|\\.env\\." .. c.seed .. "\\b"
+  elseif c.family == "cross-artifact" then
+    local f, rest = c.seed:sub(1, 1), c.seed:sub(2)
+    words = {f:upper() .. rest, f:lower() .. rest}
+    alts = {[words[1]] = true, [words[2]] = true}
+    seed_q = "\\b[" .. f:upper() .. f:lower() .. "]" .. rest .. "\\b"
+  end
+  local h0, raw0, bad = files_for(seed_q, words, literal)
   if bad then return reject("seed search hit a limit") end
   if size(h0) == 0 then return reject("no code file uses the seed (" .. raw0 .. " matches were comments, docs or tests)") end
   if size(h0) > MAX_FILES then return reject("seed is used in " .. size(h0) .. " files (max " .. MAX_FILES .. ")") end
+  if not literal then
+    -- Two definitions of the seed (such as the same method on two types) make its references ambiguous.
+    local ndef = 0
+    for p, e in pairs(h0) do
+      for _, l in ipairs(e.lines) do
+        for _, pat in ipairs(DEF[lang_of(p)] or {}) do
+          if alts[l.text:match(pat) or ""] then ndef = ndef + 1; break end
+        end
+      end
+    end
+    if ndef > 1 then return reject("ambiguous: the seed is defined " .. ndef .. " times") end
+  end
   local function add(hits, hop, via)
     local s = {}
     for p, e in pairs(hits) do
@@ -330,7 +472,7 @@ local function build(c)
     for p, e in pairs(frontier) do
       for name, defline in pairs(enclosing(p, e)) do
         local key = name .. "@" .. (lang_of(p) == "go" and (p:match("^(.*)/[^/]+$") or "") or p)
-        if not seen[key] and not defs[key] then defs[key] = {name = name, path = p, line = defline}; order[#order + 1] = key end
+        if not alts[name] and not seen[key] and not defs[key] then defs[key] = {name = name, path = p, line = defline}; order[#order + 1] = key end
       end
     end
     table.sort(order)
@@ -364,7 +506,7 @@ local function build(c)
     for _, e in pairs(nextf) do table.sort(e.lines, function(a, b) return a.n < b.n end) end
     frontier = nextf
   end
-  local hw = files_for("\\b" .. c.seed .. "\\b", c.seed, false)
+  local hw = files_for("\\b" .. c.seed .. "\\b", words, false)
   local s = {}
   for p in pairs(hw) do s[p] = true end
   qsets["seed word"] = s
@@ -416,6 +558,19 @@ for i, c in ipairs(CONFIG.candidates) do
       out[#out + 1] = string.format("%s: %s tier=%s files=%s dirs=%s grep_f1=%.2f indirect=%.2f deep=%.2f %s path=%s",
         c.id, rec.valid and "VALID" or "invalid", rec.tier or "-", m.truth_files or 0, m.directories or 0,
         m.best_grep_f1 or 0, m.indirect_share or 0, m.deep_share or 0, table.concat(rec.reasons, "; "), f.path)
+      if rec.valid then
+        -- What the seed does, for writing the behavior description in step 7.
+        local n = 0
+        for _, t in ipairs(rec.truth) do
+          if t.hop == 0 and n < 3 then
+            n = n + 1
+            out[#out + 1] = "  starts at " .. t.path .. ":" .. t.line .. ": " .. t.snippet:sub(1, 120)
+          end
+        end
+        local names = {}
+        for i, l in ipairs(rec.learned[1] or {}) do if i <= 5 then names[i] = l:match("^(%S+)") end end
+        out[#out + 1] = "  used through: " .. table.concat(names, ", ")
+      end
     end
   end
 end
@@ -429,16 +584,44 @@ local file = require("file")
 local CONFIG = {
   n = 3,          -- tasks requested
   screened = 0,   -- candidates screened in step 3
+  tiers = "hard", -- "hard,medium" only if the user asked for medium tasks with named prompts
   tasks = {       -- every path the build calls returned, valid or not
     "files/_tmp_task-key-trace-repo-001.json",
+  },
+  behavior = {    -- task id -> what its subject does, without naming it (step 7)
+    ["key-trace-repo-001"] = "the environment variable that ...",
   },
 }
 -- ===== Do not edit below this line. =====
 local valid, rejected, chosen, seeds = {}, {}, {}, {}
+-- Hard tasks always qualify. Medium tasks qualify with a behavior prompt, which hides the name a single grep
+-- would start from, or when the user asked for medium tasks. Control tasks never do.
+local tiers, leaks, behavior = {hard = true}, {}, CONFIG.behavior or {}
+for t in CONFIG.tiers:gmatch("%a+") do if t ~= "control" then tiers[t] = true end end
+local function reject(r, why) rejected[#rejected + 1] = {id = r.id, seed = r.seed, reasons = why, metrics = r.metrics} end
 for _, p in ipairs(CONFIG.tasks) do
   local r = file.read_json(p)
-  if r.valid then valid[#valid + 1] = r
-  else rejected[#rejected + 1] = {id = r.id, seed = r.seed, reasons = r.reasons, metrics = r.metrics} end
+  if not r.valid then reject(r, r.reasons)
+  elseif not (tiers[r.tier] or (r.tier == "medium" and behavior[r.id])) then
+    reject(r, {"tier " .. r.tier .. (r.tier == "medium" and " needs a behavior prompt" or " is never emitted")})
+  else valid[#valid + 1] = r end
+end
+-- Why a behavior description gives the answer away, or nil. It must not name the seed, most of the seed's
+-- words, a name the seed is used through, or an answer path.
+local function leak(text, r)
+  if text:find("\96") then return "uses backticks" end
+  local low, parts, hit = text:lower(), {}, 0
+  for w in r.seed:gsub("(%l)(%u)", "%1 %2"):gsub("[_%d]", " "):lower():gmatch("%a+") do
+    if #w >= 4 then parts[#parts + 1] = w; if low:find(w, 1, true) then hit = hit + 1 end end
+  end
+  if low:find(r.seed:lower(), 1, true) or (#parts > 0 and hit * 2 > #parts) then
+    return "names the seed or most of its words (" .. table.concat(parts, ", ") .. ")"
+  end
+  for _, l in ipairs(r.learned and r.learned[1] or {}) do
+    local n = l:match("^(%S+)")
+    if #n >= 4 and (" " .. text .. " "):find("[^%w_]" .. n:gsub("%p", "%%%0") .. "[^%w_]") then return "names " .. n end
+  end
+  for _, t in ipairs(r.truth) do if text:find(t.path, 1, true) then return "names " .. t.path end end
 end
 table.sort(valid, function(a, b)
   local x, y = a.metrics, b.metrics
@@ -448,14 +631,30 @@ table.sort(valid, function(a, b)
   return a.id < b.id
 end)
 for _, r in ipairs(valid) do
-  if #chosen < CONFIG.n and not seeds[r.seed] then seeds[r.seed] = true; chosen[#chosen + 1] = r end
+  if #chosen < CONFIG.n and not seeds[r.seed] then
+    local b = behavior[r.id]
+    local why = b and leak(b, r)
+    if why then
+      leaks[#leaks + 1] = r.id .. ": behavior text " .. why .. ". Rewrite it and run EMIT again."
+      reject(r, {"behavior text " .. why})
+    else
+      seeds[r.seed] = true
+      r.behavior, r.style = b, b and "behavior" or "named"
+      chosen[#chosen + 1] = r
+    end
+  end
 end
 local function prompt(r)
-  local direct = r.family == "key-trace"
-    and ("reads " .. r.subject .. " directly (its name as a quoted string, or process.env) or defines a constant holding its name")
-    or ("references " .. r.subject .. " itself")
+  local subject = r.behavior and "the subject" or r.subject
+  local direct = (r.family == "key-trace"
+    and ("reads " .. subject .. " directly (its name as a quoted string, or process.env) or defines a constant holding its name"))
+    or (r.family == "cross-artifact" and ("defines or references " .. subject .. " itself, in a schema or in code, " ..
+      "where code may capitalize its first letter differently"))
+    or ("defines or references " .. subject .. " itself")
   return "Repository: " .. r.repo .. ", checked out at commit " .. r.sha .. ".\n\n" ..
-    "Find every source file that uses " .. r.subject .. ", directly or indirectly. A file counts if it " ..
+    (r.behavior and ("This task describes code by what it does, not by name. The subject is " .. r.behavior ..
+      ". Find it first, then work outward from it.\n\n") or "") ..
+    "Find every source file that uses " .. subject .. ", directly or indirectly. A file counts if it " ..
     "(1) " .. direct .. ", (2) references a function, method, variable, constant or type whose definition " ..
     "does (1), or (3) references a function, method, variable, constant or type whose definition uses one of " ..
     "those from (2). For Go, a reference to an exported name counts in its own package or in a file that " ..
@@ -473,18 +672,18 @@ for i, r in ipairs(chosen) do
   local p = prompt(r)
   for _, t in ipairs(r.truth) do assert(not p:find(t.path, 1, true), "prompt leaks " .. t.path) end
   agent[i] = {id = r.id, repo = r.repo, clone_url = "https://" .. r.repo, sha = r.sha, prompt = p, answer_file = "answer.txt"}
-  details[r.id] = {family = r.family, tier = r.tier, seed = r.seed, evidence = r.truth, learned = r.learned,
-    skipped = r.skipped, metrics = r.metrics}
+  details[r.id] = {family = r.family, tier = r.tier, seed = r.seed, prompt_style = r.style, behavior = r.behavior,
+    evidence = r.truth, learned = r.learned, metrics = r.metrics}
 end
 local fa = file.json("agent-tasks", agent)
 local fg = file.csv("grader-truth", {"task_id", "path"}, function(write)
   for _, r in ipairs(chosen) do for _, t in ipairs(r.truth) do write({task_id = r.id, path = t.path}) end end
 end)
-local fe = file.csv("eval-tasks", {"id", "family", "tier", "repo", "sha", "truth_files", "directories", "best_grep_f1",
-  "indirect_share", "deep_share"}, function(write)
+local fe = file.csv("eval-tasks", {"id", "family", "tier", "prompt_style", "repo", "sha", "truth_files", "directories",
+  "best_grep_f1", "indirect_share", "deep_share"}, function(write)
   for _, r in ipairs(chosen) do
     local m = r.metrics
-    write({id = r.id, family = r.family, tier = r.tier, repo = r.repo, sha = r.sha, truth_files = m.truth_files,
+    write({id = r.id, family = r.family, tier = r.tier, prompt_style = r.style, repo = r.repo, sha = r.sha, truth_files = m.truth_files,
       directories = m.directories, best_grep_f1 = string.format("%.2f", m.best_grep_f1),
       indirect_share = string.format("%.2f", m.indirect_share), deep_share = string.format("%.2f", m.deep_share)})
   end
@@ -492,14 +691,17 @@ end)
 local fd = file.json("grader-details", {tasks = details, rejected = rejected, screened_count = CONFIG.screened,
   built_count = #CONFIG.tasks, valid_count = #valid, generated = os.date("!%Y-%m-%dT%H:%M:%SZ"),
   caveats = {"Truth sets are search-derived, not compiler-verified.",
-    "Tiers measure single-grep difficulty, not agent difficulty."}})
-local lines = {string.format("Delivered %d of %d requested. Built %d, valid %d, screened %d.", #chosen, CONFIG.n,
-  #CONFIG.tasks, #valid, CONFIG.screened), "", "| id | family | tier | truth_files | directories | best_grep_f1 |",
-  "|---|---|---|---|---|---|"}
+    "Tiers measure single-grep difficulty with the identifier known; behavior prompts do not name it, so they are harder than their tier says."}})
+local lines = {string.format("Delivered %d of %d requested (tiers: %s). Built %d, valid at those tiers %d, screened %d.",
+  #chosen, CONFIG.n, CONFIG.tiers, #CONFIG.tasks, #valid, CONFIG.screened)}
+for _, l in ipairs(leaks) do lines[#lines + 1] = l end
+lines[#lines + 1] = ""
+lines[#lines + 1] = "| id | family | tier | prompt | truth_files | directories | best_grep_f1 |"
+lines[#lines + 1] = "|---|---|---|---|---|---|---|"
 for _, r in ipairs(chosen) do
   local m = r.metrics
-  lines[#lines + 1] = string.format("| %s | %s | %s | %d | %d | %.2f |", r.id, r.family, r.tier, m.truth_files,
-    m.directories, m.best_grep_f1)
+  lines[#lines + 1] = string.format("| %s | %s | %s | %s | %d | %d | %.2f |", r.id, r.family, r.tier, r.style,
+    m.truth_files, m.directories, m.best_grep_f1)
 end
 lines[#lines + 1] = ""
 for _, f in ipairs({fa, fg, fe, fd}) do lines[#lines + 1] = f.path .. " " .. f.url end

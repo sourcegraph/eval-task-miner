@@ -20,6 +20,8 @@ Ask Deep Search, for example:
 
 > Use the eval-task-miner skill to mine 5 tasks from github.com/my-org/my-repo.
 
+The skill keeps only tasks that a single grep cannot solve: hard-tier tasks, where no single search finds the answer well, plus medium-tier tasks whose prompt describes the code by what it does instead of naming it, so there is no name to grep for. Candidates come from three places: environment variables read in code, functions that other code wraps or aliases, and GraphQL fields or proto messages shared between a schema and code. If you also want medium-tier tasks with named prompts, say so in the request.
+
 It replies with a summary table, links to five files, and a numbered "Do this next" list:
 
 | File | Who reads it |
@@ -79,7 +81,7 @@ Each trial runs in a fresh git worktree at the pinned commit. Arm A gets the Sou
 - `fail` counts runs with no answer or no result line; they are left out of the means. `capd` counts runs that ended with something other than `success`, such as `error_max_turns`. If many runs hit the cap, raise `MAX_TURNS` for both arms and run again.
 - Arm A runs with 0 MCP calls are adoption failures, not measurements of MCP.
 - Read the EXTRA FILES section first. A file that every trial returns but the answer key lacks often means the key is incomplete.
-- If every task is medium or control tier and both arms are within about 0.05 F1, the tasks cannot tell the arms apart. That is not evidence that MCP does not help.
+- If both arms are within about 0.05 F1, the tasks cannot tell the arms apart. That is not evidence that MCP does not help. `prompt_style` in `eval/eval-tasks.csv` says which tasks name their subject and which describe it.
 - Three tasks with three trials is a pilot. For a real comparison, mine at least 5 tasks including hard ones, or keep only tasks where arm B scores below about 0.7.
 
 ## Optional: let Claude drive the run
@@ -104,5 +106,5 @@ run.sh or aggregate.py. Do not retry failed runs. Tell me and wait.
 
 - Answer keys come from search plus reading files, not from a compiler, so they can miss files. The BUILD step follows names the way each language resolves them and rejects candidates whose reference chain is too broad to trace, rather than shipping a partial key.
 - Tasks mined with a version of the skill from before December 14, 2026 can have junk answer keys built from comments and help text. Re-mine them with the current `SKILL.md`.
-- Tiers measure how well a single grep finds the answer, not how hard the task is for an agent.
+- Tiers measure how well a single grep finds the answer when you know the identifier, not how hard the task is for an agent. Behavior prompts hide the identifier, so they are harder than their tier says.
 - The scripts target the Claude Code CLI. Other agents need their own `run.sh`.
