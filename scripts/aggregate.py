@@ -25,8 +25,10 @@ for f in sorted(glob.glob(f"{OUT}/*.jsonl")):
     for line in open(f):
         try: e = json.loads(line)
         except ValueError: continue
-        blocks = [b for b in (e.get("message", {}).get("content") or []) if isinstance(b, dict)] \
-            if isinstance(e.get("message", {}).get("content"), list) else []
+        if not isinstance(e, dict): continue
+        msg = e.get("message") if isinstance(e.get("message"), dict) else {}
+        content = msg.get("content") if isinstance(msg.get("content"), list) else []
+        blocks = [b for b in content if isinstance(b, dict)]
         if e.get("type") == "assistant":
             for b in blocks:
                 if b.get("type") == "tool_use":
