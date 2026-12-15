@@ -6,6 +6,9 @@ BASE=${BASE:?set BASE to the git clone}; OUT=${OUT:-results}; TRIALS=${TRIALS:-3
 ROOT=$(pwd); mkdir -p "$ROOT/$OUT"
 # Deep Search cannot write an empty JSON object, so arm B's config is created here.
 [ -f eval/mcp-B.json ] || echo '{"mcpServers":{}}' > eval/mcp-B.json
+# Claude Code otherwise defers MCP tools: the agent sees only their names, not their descriptions, until it calls
+# ToolSearch, so it rarely picks them. alwaysLoad puts the Sourcegraph tools in the prompt like the built-in tools.
+jq '.mcpServers |= map_values(. + {alwaysLoad: true})' eval/mcp-A.json > "$ROOT/$OUT/mcp-A.json" || exit 1
 jq -c --arg only "$ONLY" '.[] | select($only=="" or .id==$only)' eval/agent-tasks.json | while read -r t; do
   id=$(jq -r .id <<<"$t"); sha=$(jq -r .sha <<<"$t"); prompt=$(jq -r .prompt <<<"$t")
   for arm in A B; do
@@ -15,14 +18,15 @@ jq -c --arg only "$ONLY" '.[] | select($only=="" or .id==$only)' eval/agent-task
       git -C "$BASE" worktree add -q --detach "$d" "$sha" || { echo "worktree failed: $run"; continue; }
       if [ "$arm" = A ]; then
         # Deep Search runs on the Sourcegraph side, so its tokens and cost would not show up in arm A's numbers.
-        envcmd=(env); extra=(--disallowedTools mcp__sourcegraph__deepsearch mcp__sourcegraph__deepsearch_read mcp__sourcegraph__deepsearch_list)
+        envcmd=(env); cfg="$ROOT/$OUT/mcp-A.json"
+        extra=(--disallowedTools mcp__sourcegraph__deepsearch mcp__sourcegraph__deepsearch_read mcp__sourcegraph__deepsearch_list)
       else
         # Keep arm B off Sourcegraph entirely, including the src CLI that repo skills may suggest.
-        envcmd=(env -u SRC_ACCESS_TOKEN -u SRC_ENDPOINT); extra=()
+        envcmd=(env -u SRC_ACCESS_TOKEN -u SRC_ENDPOINT); cfg="$ROOT/eval/mcp-B.json"; extra=()
       fi
       start=$(date +%s)
       ( cd "$d" && "${envcmd[@]}" claude -p "$prompt" \
-          --strict-mcp-config --mcp-config "$ROOT/eval/mcp-$arm.json" ${extra[@]+"${extra[@]}"} \
+          --strict-mcp-config --mcp-config "$cfg" ${extra[@]+"${extra[@]}"} \
           --permission-mode acceptEdits --max-turns "$MAX_TURNS" \
           --output-format stream-json --verbose \
           < /dev/null > "$run.jsonl" 2> "$run.stderr" )
