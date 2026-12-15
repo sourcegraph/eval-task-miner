@@ -17,9 +17,12 @@ jq -c --arg only "$ONLY" '.[] | select($only=="" or .id==$only)' eval/agent-task
       d=$(mktemp -d)
       git -C "$BASE" worktree add -q --detach "$d" "$sha" || { echo "worktree failed: $run"; continue; }
       if [ "$arm" = A ]; then
-        # Deep Search runs on the Sourcegraph side, so its tokens and cost would not show up in arm A's numbers.
+        # acceptEdits approves only file edits, and nobody can approve a tool in -p mode, so allow the Sourcegraph
+        # tools explicitly. Deep Search runs on the Sourcegraph side, so its tokens and cost would not show up in
+        # arm A's numbers; the deny rules win over the allow rule.
         envcmd=(env); cfg="$ROOT/$OUT/mcp-A.json"
-        extra=(--disallowedTools mcp__sourcegraph__deepsearch mcp__sourcegraph__deepsearch_read mcp__sourcegraph__deepsearch_list)
+        extra=(--allowedTools mcp__sourcegraph
+          --disallowedTools mcp__sourcegraph__deepsearch mcp__sourcegraph__deepsearch_read mcp__sourcegraph__deepsearch_list)
       else
         # Keep arm B off Sourcegraph entirely, including the src CLI that repo skills may suggest.
         envcmd=(env -u SRC_ACCESS_TOKEN -u SRC_ENDPOINT); cfg="$ROOT/eval/mcp-B.json"; extra=()
