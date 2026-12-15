@@ -51,7 +51,9 @@ for f in sorted(glob.glob(f"{OUT}/*.jsonl")):
     p = tp / len(ans) if ans else 0.0
     rc = tp / len(t) if t else 0.0
     runs.append(dict(arm=arm, task=tid, tier=tier.get(tid, "?"), n=n, ans=ans, no_answer=not os.path.exists(ans_path),
-        harness_fail=(ans is None or res is None),
+        # An API error (such as a usage limit, 429) means the agent never got to work: not scored.
+        harness_fail=(ans is None or res is None or bool(res.get("api_error_status"))
+                      or res.get("terminal_reason") == "api_error"),
         subtype=(res or {}).get("subtype", "no_result"),
         f1=2*p*rc/(p+rc) if p+rc else 0.0, p=p, r=rc,
         secs=((res or {}).get("duration_ms") or 0) / 1000,
