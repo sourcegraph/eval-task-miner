@@ -1,15 +1,21 @@
 # Scores every run and reports accuracy, time, tokens, cost, turns and MCP calls per arm.
 # usage: python3 aggregate.py [results_dir]   (run from the folder that contains eval/)
-import csv, json, glob, os, sys
+import csv, json, glob, os, re, sys
 from collections import defaultdict
 OUT = sys.argv[1] if len(sys.argv) > 1 else "results"
 def norm(p):
-    p = p.strip().replace("\\", "/")
+    # A path, or repo:path for tasks that span repositories (github.com/org/repo:path, org/repo:path or a URL).
+    p = re.sub(r"^https?://", "", p.strip().strip("`").replace("\\", "/"))
+    repo, sep, path = p.rpartition(":")
+    if sep and "/" in repo:
+        repo = repo if repo.count("/") >= 2 else "github.com/" + repo
+        return repo.lower() + ":" + (path[2:] if path.startswith("./") else path)
     return p[2:] if p.startswith("./") else p
 truth = defaultdict(set)
 for r in csv.DictReader(open("eval/grader-truth.csv")):
     truth[r["task_id"]].add(norm(r["path"]))
 tier = {r["id"]: r["tier"] for r in csv.DictReader(open("eval/eval-tasks.csv"))}
+home = {t["id"]: t["repo"].lower() for t in json.load(open("eval/agent-tasks.json"))}
 runs = []
 for f in sorted(glob.glob(f"{OUT}/*.jsonl")):
     base = os.path.basename(f)[:-6]
@@ -30,6 +36,8 @@ for f in sorted(glob.glob(f"{OUT}/*.jsonl")):
     ans = {norm(l) for l in open(ans_path) if l.strip()} if os.path.exists(ans_path) else None
     u = (res or {}).get("usage") or {}
     t = truth[tid]
+    if ans and any(":" in x for x in t):  # cross-repo task: a bare path is a file in the checked-out repo
+        ans = {x if ":" in x else f"{home.get(tid, '')}:{x}" for x in ans}
     tp = len(t & ans) if ans is not None else 0
     p = tp / len(ans) if ans else 0.0
     rc = tp / len(t) if t else 0.0
