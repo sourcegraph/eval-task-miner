@@ -5,7 +5,7 @@ description: Mine N code-retrieval eval tasks from the user's Sourcegraph-indexe
 
 # eval-task-miner
 
-Goal: N tasks (default 3-5) whose answer is a SET OF FILE PATHS spread across a codebase, and that a single grep cannot solve. A task qualifies when it is hard tier (the best single search scores F1 <= 0.5 against its answer), or medium tier with a behavior prompt, which describes the code by what it does so there is no name to grep for. Control tasks never qualify. Medium tasks with named prompts qualify only if the user asks for them.
+Goal: N tasks (default 3-5) whose answer is a SET OF FILE PATHS, and that a single grep of the checked-out repository cannot solve. Prefer cross-repo tasks: the answer is files in OTHER repositories of the same organization that use a package of the checked-out repository, so the agent cannot find them on disk. In an A/B pilot these were the tasks where agents chose Sourcegraph on their own and beat grep (F1 0.84 vs 0.17). Single-repo tasks qualify when they are hard tier (the best single search scores F1 <= 0.5 against the answer), or medium tier with a behavior prompt, which describes the code by what it does so there is no name to grep for. Control tasks never qualify. Medium tasks with named prompts qualify only if the user asks for them.
 
 This run only MINES tasks. It cannot run Claude, so it cannot measure tokens, time or accuracy. The runner scripts live in github.com/sourcegraph/eval-task-miner. Never print or rewrite them; link to them.
 
@@ -20,11 +20,12 @@ Repos or search context, N, optional exclude paths, taken from the request. If n
 ## Steps
 1. PIN each repo to a full 40-char SHA (latest commit on the default branch, from `commit_search` with count 1).
 2. CHECKPOINT: run the CHECKPOINT template once, with `MCP_URL` set to this instance's base URL plus `/.api/mcp`. It writes `mcp-A` and empty versions of the other output files, so a failed run still leaves files behind.
-3. DISCOVER: run the DISCOVER template once per repo. It returns three candidate lists: A. key-trace (environment variables read in code), B. wrapper-chain (functions this repo defines that other code wraps or aliases), C. cross-artifact (GraphQL fields and proto messages or RPCs defined in one schema file).
-4. BUILD: run the BUILD template with up to 2 candidates per call. Alternate families A, B, C, top of each list first, and skip a family whose list is empty. Each candidate needs a unique `id` (`<family>-<repo-short>-<NNN>`, lowercase `[a-z0-9-]`), its `family` (`key-trace`, `wrapper-chain` or `cross-artifact`), the `seed` exactly as listed, and a `subject` that names it, such as "the environment variable `SRC_LOG_LEVEL`", "the function `ResolveRepoRevision`" or "the GraphQL field `viewerCanAdminister`". The template returns one line per candidate with VALID or invalid, its tier, metrics and the path of its `_tmp_task-<id>` file, and for VALID candidates the lines where the seed is used ("starts at") and the names it is used through. Keep every returned path.
-5. Repeat BUILD until N candidates are VALID at hard or medium tier, or 20 candidates are built, or 16 evaluator calls are used. Most candidates are rejected quickly (too broad, ambiguous, or too few files); that is expected, so keep going down the lists. If one family keeps failing in a repo, favor the others. A candidate reported as "not built" or "ran out of time" goes into the next call.
-6. BEHAVIOR: for each VALID hard or medium candidate, write one noun phrase that describes its subject by what the code does, without naming it. Work from the "starts at" lines; read one of those files with `read_file` only if they are not enough. Start with the kind of thing, as the subject does: "the environment variable that ...", "the function that ...", "the GraphQL field that ...". The phrase must point to exactly one thing in the repo, and must not contain backticks, the seed, most of the seed's words (for `SRC_LOG_LEVEL`, not both "log" and "level"), a name from "used through", or a file path. Example for `GOOGLE_CLOUD_PROJECT`: "the environment variable that tells managed services which cloud account their telemetry and storage belong to".
-7. EMIT: run the EMIT template with N, the number of candidates screened (entries considered from the discovery lists), every `_tmp_task` path from the BUILD calls (valid or not), and `behavior` mapping each id from step 6 to its phrase. Leave `tiers = "hard"` unless the user asked for medium tasks with named prompts. EMIT picks the best N qualifying tasks (lowest grep F1 first, one per seed), writes the task prompts, runs the leak checks and writes the four final files. If it reports that a behavior phrase leaks, rewrite that phrase and run EMIT again.
+3. DISCOVER: run the DISCOVER template once per repo. It returns four candidate lists: A. key-trace (environment variables read in code), B. wrapper-chain (functions this repo defines that other code wraps or aliases), C. cross-artifact (GraphQL fields and proto messages or RPCs defined in one schema file), D. cross-repo (Go packages of this repo that other repositories in its organization import). Use as the checked-out repo one whose packages other repos import; if list D is empty for every repo, the organization has no cross-repo tasks and you use A-C only.
+4. CROSS-REPO: build list D first, with the CROSS-REPO template, up to 2 candidates per call. The `seed` is a listed import path, or for a package marked "too many for the whole package", the import path plus `.Name` for one exported name that other repos use (find one with a short `keyword_search` for the package's import path). The `subject` names it, such as "the package `github.com/org/repo/lib/auditlog`" or "the type `CombinedRoutine` in the package `github.com/org/repo/lib/background`". Put repositories that only hold copies of other code, such as snapshots or test fixtures of the whole repo, in `exclude_repos`. A VALID cross-repo task is always hard tier and needs no behavior phrase.
+5. BUILD: run the BUILD template with up to 2 candidates per call for lists A-C. Alternate families A, B, C, top of each list first, and skip a family whose list is empty. Each candidate needs a unique `id` (`<family>-<repo-short>-<NNN>`, lowercase `[a-z0-9-]`), its `family` (`key-trace`, `wrapper-chain` or `cross-artifact`), the `seed` exactly as listed, and a `subject` that names it, such as "the environment variable `SRC_LOG_LEVEL`", "the function `ResolveRepoRevision`" or "the GraphQL field `viewerCanAdminister`". The template returns one line per candidate with VALID or invalid, its tier, metrics and the path of its `_tmp_task-<id>` file, and for VALID candidates the lines where the seed is used ("starts at") and the names it is used through. Keep every returned path.
+6. Repeat CROSS-REPO and BUILD until N candidates are VALID at hard or medium tier, or 20 candidates are built, or 16 evaluator calls are used. Most candidates are rejected quickly (too broad, ambiguous, or too few files); that is expected, so keep going down the lists. If one family keeps failing in a repo, favor the others. A candidate reported as "not built" or "ran out of time" goes into the next call.
+7. BEHAVIOR: for each VALID hard or medium candidate from BUILD (not CROSS-REPO), write one noun phrase that describes its subject by what the code does, without naming it. Work from the "starts at" lines; read one of those files with `read_file` only if they are not enough. Start with the kind of thing, as the subject does: "the environment variable that ...", "the function that ...", "the GraphQL field that ...". The phrase must point to exactly one thing in the repo, and must not contain backticks, the seed, most of the seed's words (for `SRC_LOG_LEVEL`, not both "log" and "level"), a name from "used through", or a file path. Example for `GOOGLE_CLOUD_PROJECT`: "the environment variable that tells managed services which cloud account their telemetry and storage belong to".
+8. EMIT: run the EMIT template with N, the number of candidates screened (entries considered from the discovery lists), every `_tmp_task` path from the CROSS-REPO and BUILD calls (valid or not), and `behavior` mapping each id from step 7 to its phrase. Leave `tiers = "hard"` unless the user asked for medium tasks with named prompts. EMIT picks the best N qualifying tasks (lowest grep F1 first, one per seed), writes the task prompts, runs the leak checks and writes the four final files. If it reports that a behavior phrase leaks, rewrite that phrase and run EMIT again.
 
 ## Stopping rules
 - Do not stop below N while discovered candidates remain unbuilt and budget remains.
@@ -33,6 +34,9 @@ Repos or search context, N, optional exclude paths, taken from the request. If n
 
 ## What the BUILD template measures
 Round 0 is every code file that uses the seed: for key-trace, the key as a whole quoted string (as in `Getenv("KEY")` or `const X = "KEY"`) or after `.env.`; for the other families, the seed as a whole word, where a cross-artifact seed also matches with its first letter capitalized the other way (a GraphQL field and its Go resolver). Comments, help text and docs never count. A seed defined more than once in code, such as the same method on two types, is rejected as ambiguous. Round 1 adds files that reference the function, method, variable, constant or type defined around each seed use; inside a Go struct or interface, that is the field or method, not the type. Round 2 does the same for every round 1 match. References are searched the way the language resolves names: Go in the same package or, for exported names, in importing files as `pkg.Name` (or `.Name` for methods); TypeScript/JavaScript in files whose import resolves to the defining module; Python in files that mention the module. A file in the same Go package that only defines a method of the same name on another type does not count. A file's hop is the round it first appears in. Tests, test utilities, mocks, fixtures, examples, stories, generated code (including protobuf, Connect and GraphQL codegen output), vendored code, docs, dev tooling and non-code files are excluded. The template never ships a partial answer: if the seed is used in more than 40 files, a name is used in more than 60, a round has more than 60 files to follow or finds more than 10 definitions to follow, or the answer passes 40 files, the candidate is rejected as too broad. A candidate is VALID with 4-40 files, 2 or more top-two-level directories, and at least 40% of files at hop 1 or 2. Its tier comes from the best F1 any single search (including a plain grep for each name) achieves against the answer: hard (<= 0.5), medium (0.5-0.85), control (> 0.85). Tiers assume the searcher knows the seed, so a behavior prompt makes a task harder than its tier says.
+
+## What the CROSS-REPO template measures
+The answer is every Go file in other repositories of the checked-out repository's organization that imports the seed package, or, for a seed with `.Name`, that imports the package and uses that name through the name the file imports it as. Repositories whose root `go.mod` declares the checked-out repository's own module are copies and left out, as are those in `exclude_repos`. Tests, mocks, fakes, fixtures, examples, generated and vendored code and docs are excluded. A candidate is VALID with 4-40 files in 2 or more other repositories. Answer paths are written `<repository>:<path>`, and EMIT records each repository's head commit, because the other repositories are not pinned. `org_grep_f1` is the best F1 of one plain organization-wide search for the seed, which an agent with GitHub code search could also run.
 
 ## Output files
 Exactly five, written by the templates: `agent-tasks.json` (the only file the agent under test sees), `grader-truth.csv`, `grader-details.json`, `eval-tasks.csv`, `mcp-A.json`. The runner scripts create `mcp-B.json` themselves.
@@ -199,6 +203,30 @@ for _, k in ipairs(c.names) do if count(c.files[k]) == 1 then schema[#schema + 1
 table.sort(schema, function(x, y) if #x ~= #y then return #x > #y end return x < y end)
 while #schema > 15 do table.remove(schema) end
 
+-- D. cross-repo: packages of this repository that other repositories in its organization import (Go).
+local ORG = CONFIG.repo:match("^(.+)/[^/]+$")
+local OSCOPE = " repo:^" .. (ORG:gsub("%.", "\\.")) .. "/ -repo:^" .. (CONFIG.repo:gsub("%.", "\\.")) .. "$ count:all case:yes"
+local copies, xr = {}, {}
+search.regex("^module\\s+" .. (CONFIG.repo:gsub("%.", "\\.")) .. "\\s*$ file:^go\\.mod$" .. OSCOPE, function(m) copies[m.repo] = true end)
+local xst = search.keyword(CONFIG.repo .. "/ file:\\.go$" .. OSCOPE, function(m)
+  if copies[m.repo] or skipped(m.path) then return end
+  for _, c in ipairs(m.chunks or {}) do
+    for p in c.content:gmatch('"' .. (CONFIG.repo:gsub("%p", "%%%0")) .. '/([%w_%-%./]+)"') do
+      xr[p] = xr[p] or {files = {}, repos = {}}
+      xr[p].files[m.repo .. ":" .. m.path] = true
+      xr[p].repos[m.repo] = true
+    end
+  end
+end)
+if xst.limitHit or xst.incomplete then partial = true end
+local xpk = {}
+for p, v in pairs(xr) do
+  local nf, nr = count(v.files), count(v.repos)
+  if nr >= 2 and nf >= 4 then xpk[#xpk + 1] = {p = p, nf = nf, nr = nr} end
+end
+table.sort(xpk, function(x, y) if x.nr ~= y.nr then return x.nr > y.nr end return x.p < y.p end)
+while #xpk > 15 do table.remove(xpk) end
+
 local out = {"Searches hit a limit: " .. (partial and "yes, lists are partial" or "no"), "",
   "A. key-trace (subject: the environment variable KEY):"}
 for _, k in ipairs(keys) do out[#out + 1] = "  " .. k .. " (" .. count(a.files[k]) .. " reading files)" end
@@ -209,8 +237,177 @@ for _, k in ipairs(schema) do
   local p = next(c.files[k])
   out[#out + 1] = "  " .. k .. " (" .. (p:find("%.proto$") and "proto" or "GraphQL") .. ", " .. p .. ")"
 end
-out[#out + 1] = "Build candidates from all three lists, alternating A, B, C, top of each list first."
+out[#out + 1] = "D. cross-repo (BUILD with the CROSS-REPO template; seed is the import path, or import path plus .Name):"
+for _, x in ipairs(xpk) do
+  out[#out + 1] = "  " .. CONFIG.repo .. "/" .. x.p .. " (" .. x.nf .. " importing files in " .. x.nr .. " other repositories" ..
+    (x.nf > 40 and "; too many for the whole package, so pick one exported name" or "") .. ")"
+end
+out[#out + 1] = "Build cross-repo candidates first, then alternate A, B, C, top of each list first."
 return table.concat(out, "\n")
+```
+
+### CROSS-REPO
+
+```lua
+local search, file = require("search"), require("file")
+local CONFIG = {
+  repo = "github.com/OWNER/REPO", -- the repository the agent gets checked out
+  sha = "FULL_40_CHAR_SHA",
+  exclude_repos = {},             -- other repositories to leave out, such as "github.com/OWNER/old-fork"
+  candidates = { -- at most 2 per call; seed is a Go import path, or an import path plus .Name for one exported name
+    {id = "cross-repo-repo-001", seed = "github.com/OWNER/REPO/lib/somepkg", subject = "the package `github.com/OWNER/REPO/lib/somepkg`"},
+  },
+}
+-- ===== Do not edit below this line. =====
+local T0, NSEARCH = os.time(), 0
+local MIN_FILES, MAX_FILES = 4, 40
+local EXCLUDE = {"_test%.go$", "/test[%w_]*/", "/[%w_]*test/", "/[%w_]*testutils?/", "/[%w_]*testing/",
+  "/[%w_]*testhelpers?/", "/mocks?/", "/mock_", "_mock%.", "/fakes?/", "/fixtures?/", "/examples?/", "/vendor/",
+  "/third[-_]party/", "/generated/", "%.pb%.go$", "_gen%.go$", "%.gen%.", "%.generated%.", "%.connect%.go$",
+  "/[%w_]*gen/", "/docs?/"}
+local function rx(s) return (s:gsub("([%.%-%+%$%(%)%[%]%^%*%?|{}])", "\\%1")) end
+local function lp(s) return (s:gsub("%p", "%%%0")) end
+local function excluded(p)
+  local s = "/" .. p
+  for _, pat in ipairs(EXCLUDE) do if s:find(pat) then return true end end
+  return false
+end
+-- Whether line l contains word as a whole word (frontier patterns are not available here).
+local function has_word(l, word)
+  local from = 1
+  while true do
+    local s, e = l:find(word, from, true)
+    if not s then return false end
+    if not l:sub(s - 1, s - 1):find("[%w_]") and not l:sub(e + 1, e + 1):find("[%w_]") then return true end
+    from = e + 1
+  end
+end
+local function is_comment(l) local t = l:match("^%s*(.-)$") return t:find("^//") or t:find("^/?%*") end
+local ORG = CONFIG.repo:match("^(.+)/[^/]+$")
+local SCOPE = " repo:^" .. rx(ORG) .. "/ -repo:^" .. rx(CONFIG.repo) .. "$"
+for _, r in ipairs(CONFIG.exclude_repos) do SCOPE = SCOPE .. " -repo:^" .. rx(r) .. "$" end
+local function find(q, cb)
+  NSEARCH = NSEARCH + 1
+  local st = search.regex(q .. " count:all case:yes", cb)
+  return st.limitHit or st.incomplete
+end
+-- Repositories whose root go.mod declares this repository's own module are copies of it, not users of it. Other
+-- copies, such as snapshots under another module name, go in CONFIG.exclude_repos.
+local COPIES
+local function copies()
+  if COPIES then return COPIES end
+  COPIES = {}
+  find("^module\\s+" .. rx(CONFIG.repo) .. "\\s*$ file:^go\\.mod$" .. SCOPE, function(m) COPIES[m.repo] = true end)
+  return COPIES
+end
+local function lines_of(m, f)
+  for _, c in ipairs(m.chunks or {}) do
+    for l in (c.content .. "\n"):gmatch("([^\n]*)\n") do if not is_comment(l) then f(l) end end
+  end
+end
+local function build(c)
+  local rec = {id = c.id, family = "cross-repo", seed = c.seed, subject = c.subject, repo = CONFIG.repo, sha = CONFIG.sha,
+    valid = false, reasons = {}, skip_repos = {}, notes = {}}
+  local function reject(msg) rec.reasons[#rec.reasons + 1] = msg; return rec end
+  local dir, last = c.seed:match("^(.*)/([^/]+)$")
+  if not dir then return reject("seed is not an import path") end
+  local pname, sym = last:match("^([^.]+)%.([%u][%w_]*)$")
+  local pkg = sym and (dir .. "/" .. pname) or c.seed
+  if pkg:sub(1, #CONFIG.repo + 1) ~= CONFIG.repo .. "/" then return reject("seed is not a package of " .. CONFIG.repo) end
+  -- The package's own name, for importers that do not rename it.
+  local name = pkg:match("([^/]+)$")
+  find("^package\\s+\\w+ file:^" .. rx(pkg:sub(#CONFIG.repo + 2)) .. "/[^/]+\\.go$ -file:_test\\.go$ repo:^" ..
+    rx(CONFIG.repo) .. "$ rev:" .. CONFIG.sha, function(m)
+    lines_of(m, function(l) name = l:match("^package%s+([%w_]+)") or name end)
+    return false
+  end)
+  local skip = {}
+  for r in pairs(copies()) do skip[r] = "declares this repository's Go module, so it is a copy" end
+  -- Files in other repositories that import the package, with the name each file uses for it.
+  local importers, n = {}, 0
+  local bad = find(rx(pkg) .. "\\x22 file:\\.go$" .. SCOPE, function(m)
+    if skip[m.repo] or excluded(m.path) then return end
+    lines_of(m, function(l)
+      local alias = l:match('^%s*([%w_%.]*)%s*"' .. lp(pkg) .. '"')
+      if alias then
+        importers[m.repo .. ":" .. m.path] = {repo = m.repo, path = m.path, alias = alias ~= "" and alias or name}
+      end
+    end)
+  end)
+  if bad then return reject("import search hit a limit") end
+  local truth = {}
+  if not sym then
+    for k, f in pairs(importers) do truth[k] = f end
+  else
+    bad = find("\\b" .. sym .. "\\b file:\\.go$ file:has.content(" .. rx(pkg) .. "\\x22)" .. SCOPE, function(m)
+      local f = importers[m.repo .. ":" .. m.path]
+      if not f or f.alias == "_" then return end
+      lines_of(m, function(l)
+        if has_word(l, f.alias == "." and sym or (f.alias .. "." .. sym)) then truth[m.repo .. ":" .. m.path] = f end
+      end)
+    end)
+    if bad then return reject("usage search hit a limit") end
+  end
+  local paths, repos = {}, {}
+  for k, f in pairs(truth) do
+    if not skip[f.repo] then paths[#paths + 1] = k; repos[f.repo] = true end
+  end
+  table.sort(paths)
+  for r, why in pairs(skip) do rec.skip_repos[#rec.skip_repos + 1] = r; rec.notes[#rec.notes + 1] = r .. " " .. why end
+  for _, r in ipairs(CONFIG.exclude_repos) do rec.skip_repos[#rec.skip_repos + 1] = r end
+  table.sort(rec.skip_repos)
+  local nr = 0
+  rec.heads = {}
+  for r in pairs(repos) do
+    nr = nr + 1
+    if nr <= 12 then
+      NSEARCH = NSEARCH + 1
+      search.commit("repo:^" .. rx(r) .. "$ count:1", {}, function(m) rec.heads[r] = m.oid; return false end)
+    end
+  end
+  -- What one plain search across the organization finds, for comparison with an agent that can search GitHub.
+  local plain, tp, ns = {}, 0, 0
+  find((sym and ("\\b" .. name .. "\\." .. sym .. "\\b") or rx(pkg)) .. " file:\\.go$" .. SCOPE, function(m)
+    plain[m.repo .. ":" .. m.path] = true
+  end)
+  local truthset = {}
+  for _, k in ipairs(paths) do truthset[k] = true end
+  for k in pairs(plain) do ns = ns + 1; if truthset[k] then tp = tp + 1 end end
+  local org_f1 = (tp > 0) and (2 * (tp / ns) * (tp / #paths) / (tp / ns + tp / #paths)) or 0
+  rec.metrics = {truth_files = #paths, directories = nr, indirect_share = 0, deep_share = 0, best_grep_f1 = 0,
+    org_grep_f1 = org_f1, best_query = "none: every answer file is outside the checkout"}
+  if #paths < MIN_FILES or #paths > MAX_FILES then reject(#paths .. " files (need " .. MIN_FILES .. "-" .. MAX_FILES .. ")") end
+  if nr < 2 then reject(nr .. " repositories (need 2 or more)") end
+  rec.valid = #rec.reasons == 0
+  rec.tier = "hard"
+  rec.truth = {}
+  for i, k in ipairs(paths) do
+    local f = truth[k]
+    rec.truth[i] = {path = f.repo .. ":" .. f.path, hop = 0, via = sym or pkg}
+  end
+  return rec
+end
+local out = {}
+for i, c in ipairs(CONFIG.candidates) do
+  if i > 2 then
+    out[#out + 1] = c.id .. ": not built, max 2 per call. Put it in the next call."
+  elseif os.time() - T0 > 60 or NSEARCH > 60 then
+    out[#out + 1] = c.id .. ": not built, out of time or searches. Put it in the next call."
+  else
+    local ok, rec = pcall(build, c)
+    if not ok then
+      out[#out + 1] = c.id .. ": script error: " .. tostring(rec):sub(1, 200)
+    else
+      local f = file.json("_tmp_task-" .. c.id, rec)
+      local m = rec.metrics or {}
+      out[#out + 1] = string.format("%s: %s files=%s repos=%s org_grep_f1=%.2f %s path=%s", c.id,
+        rec.valid and "VALID" or "invalid", m.truth_files or 0, m.directories or 0, m.org_grep_f1 or 0,
+        table.concat(rec.reasons, "; "), f.path)
+      if #rec.notes > 0 then out[#out + 1] = "  left out: " .. table.concat(rec.notes, "; ") end
+    end
+  end
+end
+return table.concat(out, "\n") .. "\nsearches used: " .. NSEARCH .. " of 100"
 ```
 
 ### BUILD
@@ -644,7 +841,24 @@ for _, r in ipairs(valid) do
     end
   end
 end
+local function xprompt(r)
+  local org = r.repo:match("^(.+)/[^/]+$")
+  local skip = {}
+  for _, x in ipairs(r.skip_repos or {}) do skip[#skip + 1] = x end
+  local what = r.seed:match("%.([%u][%w_]*)$") and "uses it" or "imports it"
+  return "Repository: " .. r.repo .. ", checked out at commit " .. r.sha .. ". It is the only repository checked " ..
+    "out locally. Other repositories in the " .. org .. " organization use packages from it.\n\n" ..
+    "We plan to change " .. r.subject .. ". Find every Go file in other repositories of the " .. org ..
+    " organization that " .. what .. ", so their owners can be told. Do not list files in this repository.\n\n" ..
+    "Count only source files: no tests, test helpers, fakes or mocks, no generated code (such as *.pb.go or " ..
+    "*.connect.go), no vendored code and no documentation. For other repositories, use their default branch." ..
+    (#skip > 0 and (" Ignore " .. table.concat(skip, ", ") .. ", which only hold copies of other code.") or "") ..
+    "\n\nWrite your final answer to `answer.txt` in the repository root, one file per line as " ..
+    "`<repository>:<path>`, for example `" .. org .. "/some-repo:cmd/server/main.go`. No other text. " ..
+    "Include every file that qualifies."
+end
 local function prompt(r)
+  if r.family == "cross-repo" then return xprompt(r) end
   local subject = r.behavior and "the subject" or r.subject
   local direct = (r.family == "key-trace"
     and ("reads " .. subject .. " directly (its name as a quoted string, or process.env) or defines a constant holding its name"))
@@ -673,6 +887,7 @@ for i, r in ipairs(chosen) do
   for _, t in ipairs(r.truth) do assert(not p:find(t.path, 1, true), "prompt leaks " .. t.path) end
   agent[i] = {id = r.id, repo = r.repo, clone_url = "https://" .. r.repo, sha = r.sha, prompt = p, answer_file = "answer.txt"}
   details[r.id] = {family = r.family, tier = r.tier, seed = r.seed, prompt_style = r.style, behavior = r.behavior,
+    repo_heads = r.heads, org_grep_f1 = r.metrics.org_grep_f1,
     evidence = r.truth, learned = r.learned, metrics = r.metrics}
 end
 local fa = file.json("agent-tasks", agent)

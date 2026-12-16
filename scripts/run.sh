@@ -9,6 +9,9 @@ ROOT=$(pwd); mkdir -p "$ROOT/$OUT"
 # Claude Code otherwise defers MCP tools: the agent sees only their names, not their descriptions, until it calls
 # ToolSearch, so it rarely picks them. alwaysLoad puts the Sourcegraph tools in the prompt like the built-in tools.
 jq '.mcpServers |= map_values(. + {alwaysLoad: true})' eval/mcp-A.json > "$ROOT/$OUT/mcp-A.json" || exit 1
+# Both arms may search GitHub and clone other repositories, as a developer without Sourcegraph would, so arm A is
+# arm B plus Sourcegraph. This needs the gh CLI signed in; preflight.sh checks it.
+search=("Bash(gh search *)" "Bash(gh repo clone *)" "Bash(git clone *)")
 jq -c --arg only "$ONLY" '.[] | select($only=="" or .id==$only)' eval/agent-tasks.json | while read -r t; do
   id=$(jq -r .id <<<"$t"); sha=$(jq -r .sha <<<"$t"); prompt=$(jq -r .prompt <<<"$t")
   for arm in A B; do
@@ -21,11 +24,11 @@ jq -c --arg only "$ONLY" '.[] | select($only=="" or .id==$only)' eval/agent-task
         # tools explicitly. Deep Search runs on the Sourcegraph side, so its tokens and cost would not show up in
         # arm A's numbers; the deny rules win over the allow rule.
         envcmd=(env); cfg="$ROOT/$OUT/mcp-A.json"
-        extra=(--allowedTools mcp__sourcegraph
+        extra=(--allowedTools mcp__sourcegraph "${search[@]}"
           --disallowedTools mcp__sourcegraph__deepsearch mcp__sourcegraph__deepsearch_read mcp__sourcegraph__deepsearch_list)
       else
         # Keep arm B off Sourcegraph entirely, including the src CLI that repo skills may suggest.
-        envcmd=(env -u SRC_ACCESS_TOKEN -u SRC_ENDPOINT); cfg="$ROOT/eval/mcp-B.json"; extra=()
+        envcmd=(env -u SRC_ACCESS_TOKEN -u SRC_ENDPOINT); cfg="$ROOT/eval/mcp-B.json"; extra=(--allowedTools "${search[@]}")
       fi
       start=$(date +%s)
       ( cd "$d" && "${envcmd[@]}" claude -p "$prompt" \

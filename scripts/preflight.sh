@@ -8,6 +8,7 @@ for f in agent-tasks.json grader-truth.csv eval-tasks.csv mcp-A.json mcp-B.json;
   [ -f "eval/$f" ] || { echo "FAIL: eval/$f missing"; bad=1; }
 done
 [ -n "${SRC_ACCESS_TOKEN:-}" ] || { echo "FAIL: SRC_ACCESS_TOKEN is not set"; bad=1; }
+if gh auth status >/dev/null 2>&1; then echo "OK: gh is signed in"; else echo "FAIL: gh is not signed in, so neither arm can search or clone other repos. Run: gh auth login"; bad=1; fi
 [ -z "${ANTHROPIC_API_KEY:-}" ] || echo "WARN: ANTHROPIC_API_KEY is set. On a 401, run: unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN"
 hi=$(claude -p "say hi" --output-format json < /dev/null)
 if echo "$hi" | jq -e '.is_error == false' >/dev/null; then

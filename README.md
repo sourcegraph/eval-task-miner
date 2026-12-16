@@ -20,7 +20,7 @@ Ask Deep Search, for example:
 
 > Use the eval-task-miner skill to mine 5 tasks from github.com/my-org/my-repo.
 
-The skill keeps only tasks that a single grep cannot solve: hard-tier tasks, where no single search finds the answer well, plus medium-tier tasks whose prompt describes the code by what it does instead of naming it, so there is no name to grep for. Candidates come from three places: environment variables read in code, functions that other code wraps or aliases, and GraphQL fields or proto messages shared between a schema and code. If you also want medium-tier tasks with named prompts, say so in the request.
+The skill keeps only tasks that a single grep of the checked-out repository cannot solve, and prefers cross-repo tasks: find every file in other repositories of your organization that uses a package of the checked-out one. In a pilot on Sourcegraph's own repositories, those were the tasks where the agent chose Sourcegraph on its own and beat local search (F1 0.84 vs 0.17). It also mines single-repo tasks from environment variables, functions that other code wraps or aliases, and GraphQL fields or proto messages, keeping hard-tier ones and medium-tier ones whose prompt describes the code instead of naming it. If you also want medium-tier tasks with named prompts, say so in the request. Cross-repo tasks need Go code and an organization whose repositories import each other.
 
 It replies with a summary table, links to five files, and a numbered "Do this next" list:
 
@@ -35,7 +35,7 @@ It replies with a summary table, links to five files, and a numbered "Do this ne
 
 ## 3. Run the A/B test
 
-You need `git`, `jq`, `python3` and the [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code).
+You need `git`, `jq`, `python3`, the [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) and the [GitHub CLI](https://cli.github.com) signed in (`gh auth login`) with access to the repositories under test.
 
 1. Put the five downloaded files in a folder named `eval/`, outside any repo checkout.
 2. In the folder that contains `eval/`, get the scripts:
@@ -73,7 +73,7 @@ You need `git`, `jq`, `python3` and the [Claude Code CLI](https://docs.anthropic
 
 8. Report: `python3 aggregate.py results`. Every run is also in `results/runs.csv`.
 
-Each trial runs in a fresh git worktree at the pinned commit. Arm A gets the Sourcegraph MCP server plus local tools. `run.sh` loads the Sourcegraph tools into the prompt upfront (`alwaysLoad`), because by default Claude Code shows the agent only their names until it searches for them, and agents then rarely use them. It also allows the Sourcegraph tools explicitly, because `--permission-mode acceptEdits` approves only file edits and nobody can approve a tool in `claude -p`. The Deep Search tools are blocked, because Deep Search does its work on the Sourcegraph side and its tokens and cost would not appear in arm A's numbers. Arm B gets local tools only and runs without `SRC_ACCESS_TOKEN` and `SRC_ENDPOINT`, so it cannot reach Sourcegraph through the `src` CLI either. Both arms use `--permission-mode acceptEdits`, which can deny some shell commands, such as pipelines; check the `.jsonl` files for repeated denials if an arm runs out of turns. The agent never measures itself: time, tokens and cost come from the `result` line of each run's stream-json output.
+Each trial runs in a fresh git worktree at the pinned commit. Arm A gets the Sourcegraph MCP server plus local tools. `run.sh` loads the Sourcegraph tools into the prompt upfront (`alwaysLoad`), because by default Claude Code shows the agent only their names until it searches for them, and agents then rarely use them. It also allows the Sourcegraph tools explicitly, because `--permission-mode acceptEdits` approves only file edits and nobody can approve a tool in `claude -p`. The Deep Search tools are blocked, because Deep Search does its work on the Sourcegraph side and its tokens and cost would not appear in arm A's numbers. Arm B runs without `SRC_ACCESS_TOKEN` and `SRC_ENDPOINT`, so it cannot reach Sourcegraph through the `src` CLI either. Both arms may run `gh search`, `gh repo clone` and `git clone`, as a developer without Sourcegraph would, so arm A is arm B plus Sourcegraph. Both arms use `--permission-mode acceptEdits`, which can deny some shell commands, such as pipelines; check the `.jsonl` files for repeated denials if an arm runs out of turns. The agent never measures itself: time, tokens and cost come from the `result` line of each run's stream-json output.
 
 ## How to read the report
 
@@ -104,6 +104,7 @@ run.sh or aggregate.py. Do not retry failed runs. Tell me and wait.
 
 ## Caveats
 
+- Cross-repo answer keys use the other repositories' default branches on the day they were mined, recorded in `grader-details.json`. Run cross-repo tasks soon after mining; the answers drift as those repositories change.
 - Answer keys come from search plus reading files, not from a compiler, so they can miss files. The BUILD step follows names the way each language resolves them and rejects candidates whose reference chain is too broad to trace, rather than shipping a partial key.
 - Tasks mined with a version of the skill from before December 14, 2026 can have junk answer keys built from comments and help text. Re-mine them with the current `SKILL.md`.
 - Tiers measure how well a single grep finds the answer when you know the identifier, not how hard the task is for an agent. Behavior prompts hide the identifier, so they are harder than their tier says.
