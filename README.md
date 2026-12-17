@@ -46,11 +46,12 @@ You need `git`, `jq`, `python3`, the [Claude Code CLI](https://docs.anthropic.co
    ```
 
 3. Clone the repo under test once: `git clone <clone_url from agent-tasks.json> base`.
-4. Set credentials. Claude Code should use its own login, not a stale API key:
+4. Set credentials. Claude Code should use its own login, not a stale API key. Both arms may call the GitHub API with `gh api`, which can also write, so they get a separate token that can only read public repositories. Create it at https://github.com/settings/personal-access-tokens/new with Repository access "Public repositories" and no permissions.
 
    ```bash
    unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
    export SRC_ACCESS_TOKEN=<your Sourcegraph access token>
+   export EVAL_GH_TOKEN=<the read-only GitHub token, github_pat_...>
    ```
 
 5. Run `./preflight.sh`. The last line must be `PREFLIGHT PASSED`.
@@ -71,16 +72,17 @@ You need `git`, `jq`, `python3`, the [Claude Code CLI](https://docs.anthropic.co
 
    Follow it with `tail -f run.log`. It is done when `pgrep -f run.sh` prints nothing.
 
-8. Report: `python3 aggregate.py results`. Every run is also in `results/runs.csv`.
+8. Report: `python3 aggregate.py results`. Every run is also in `results/runs.csv`. For cross-repo tasks it checks extra files on GitHub with your own `gh` login (read-only calls) and caches the verdicts in `eval/verified-extras.json`.
 
-Each trial runs in a fresh git worktree at the pinned commit. Arm A gets the Sourcegraph MCP server plus local tools. `run.sh` loads the Sourcegraph tools into the prompt upfront (`alwaysLoad`), because by default Claude Code shows the agent only their names until it searches for them, and agents then rarely use them. It also allows the Sourcegraph tools explicitly, because `--permission-mode acceptEdits` approves only file edits and nobody can approve a tool in `claude -p`. The Deep Search tools are blocked, because Deep Search does its work on the Sourcegraph side and its tokens and cost would not appear in arm A's numbers. Arm B runs without `SRC_ACCESS_TOKEN` and `SRC_ENDPOINT`, so it cannot reach Sourcegraph through the `src` CLI either. Both arms may run `gh search`, `gh repo clone` and `git clone`, as a developer without Sourcegraph would, so arm A is arm B plus Sourcegraph. Both arms use `--permission-mode acceptEdits`, which can deny some shell commands, such as pipelines; check the `.jsonl` files for repeated denials if an arm runs out of turns. The agent never measures itself: time, tokens and cost come from the `result` line of each run's stream-json output.
+Each trial runs in a fresh git worktree at the pinned commit. Arm A gets the Sourcegraph MCP server plus local tools. `run.sh` loads the Sourcegraph tools into the prompt upfront (`alwaysLoad`), because by default Claude Code shows the agent only their names until it searches for them, and agents then rarely use them. It also allows the Sourcegraph tools explicitly, because `--permission-mode acceptEdits` approves only file edits and nobody can approve a tool in `claude -p`. The Deep Search tools are blocked, because Deep Search does its work on the Sourcegraph side and its tokens and cost would not appear in arm A's numbers. Arm B runs without `SRC_ACCESS_TOKEN` and `SRC_ENDPOINT`, so it cannot reach Sourcegraph through the `src` CLI either. Both arms may run `gh search`, `gh api`, `gh repo clone` and `git clone`, as a developer without Sourcegraph would, so arm A is arm B plus Sourcegraph. Agents reach for `gh search` and `gh api` about equally, so allowing only one made arm B's score depend on which command it typed. They run with `EVAL_GH_TOKEN` instead of your `gh` login, so they cannot write to GitHub. Both arms use `--permission-mode acceptEdits`, which can deny some shell commands, such as pipelines; check the `.jsonl` files for repeated denials if an arm runs out of turns. The agent never measures itself: time, tokens and cost come from the `result` line of each run's stream-json output.
 
 ## How to read the report
 
 - Compare accuracy, time, tokens and cost together. Equal F1 with fewer turns, tokens or seconds in arm A is still a result.
 - `fail` counts runs with no result line; they are left out of the means. A run that finished without writing `answer.txt` gave up, and scores F1 0. `mcp` counts only MCP calls that ran; denied or failed calls are listed under WARNINGS. `capd` counts runs that ended with something other than `success`, such as `error_max_turns`. If many runs hit the cap, raise `MAX_TURNS` for both arms and run again.
 - Arm A runs with 0 MCP calls are adoption failures, not measurements of MCP.
-- Read the EXTRA FILES section first. A file that every trial returns but the answer key lacks often means the key is incomplete.
+- For cross-repo tasks, read CHECKED EXTRAS first. The answer key only covers repositories that Sourcegraph indexes, but agents with GitHub search find importers in other repositories too. `aggregate.py` reads each extra file from GitHub and counts it as correct when it imports the package (and, for a `.Name` seed, uses the name), is not a test, generated or vendored file, and is in the organization. So recall is measured against the key plus every file any run verifiably found, and precision counts only real mistakes. `--key-only` scores against the key alone. Many verified extras also show how much of the organization Sourcegraph does not index, which limits arm A.
+- For single-repo tasks, read the EXTRA FILES section. A file that every trial returns but the answer key lacks often means the key is incomplete.
 - If both arms are within about 0.05 F1, the tasks cannot tell the arms apart. That is not evidence that MCP does not help. `prompt_style` in `eval/eval-tasks.csv` says which tasks name their subject and which describe it.
 - Three tasks with three trials is a pilot. For a real comparison, mine at least 5 tasks including hard ones, or keep only tasks where arm B scores below about 0.7.
 
@@ -104,6 +106,7 @@ run.sh or aggregate.py. Do not retry failed runs. Tell me and wait.
 
 ## Caveats
 
+- Vendored code is left out of answer keys, including Go code copied under a folder named like a domain, such as `deps/github.com/...` or `third_party/k8s.io/...`. Folders like that directly under `src/` (GOPATH layouts, Kubernetes `staging/src`) count as the repository's own code.
 - Cross-repo answer keys use the other repositories' default branches on the day they were mined, recorded in `grader-details.json`. Run cross-repo tasks soon after mining; the answers drift as those repositories change.
 - Answer keys come from search plus reading files, not from a compiler, so they can miss files. The BUILD step follows names the way each language resolves them and rejects candidates whose reference chain is too broad to trace, rather than shipping a partial key.
 - Tasks mined with a version of the skill from before December 14, 2026 can have junk answer keys built from comments and help text. Re-mine them with the current `SKILL.md`.

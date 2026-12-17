@@ -33,10 +33,10 @@ Repos or search context, N, optional exclude paths, taken from the request. If n
 - Report fewer than N only after 20 candidates were built or every discovery list was used up, and say how many were invalid and why.
 
 ## What the BUILD template measures
-Round 0 is every code file that uses the seed: for key-trace, the key as a whole quoted string (as in `Getenv("KEY")` or `const X = "KEY"`) or after `.env.`; for the other families, the seed as a whole word, where a cross-artifact seed also matches with its first letter capitalized the other way (a GraphQL field and its Go resolver). Comments, help text and docs never count. A seed defined more than once in code, such as the same method on two types, is rejected as ambiguous. Round 1 adds files that reference the function, method, variable, constant or type defined around each seed use; inside a Go struct or interface, that is the field or method, not the type. Round 2 does the same for every round 1 match. References are searched the way the language resolves names: Go in the same package or, for exported names, in importing files as `pkg.Name` (or `.Name` for methods); TypeScript/JavaScript in files whose import resolves to the defining module; Python in files that mention the module. A file in the same Go package that only defines a method of the same name on another type does not count. A file's hop is the round it first appears in. Tests, test utilities, mocks, fixtures, examples, stories, generated code (including protobuf, Connect and GraphQL codegen output), vendored code, docs, dev tooling and non-code files are excluded. The template never ships a partial answer: if the seed is used in more than 40 files, a name is used in more than 60, a round has more than 60 files to follow or finds more than 10 definitions to follow, or the answer passes 40 files, the candidate is rejected as too broad. A candidate is VALID with 4-40 files, 2 or more top-two-level directories, and at least 40% of files at hop 1 or 2. Its tier comes from the best F1 any single search (including a plain grep for each name) achieves against the answer: hard (<= 0.5), medium (0.5-0.85), control (> 0.85). Tiers assume the searcher knows the seed, so a behavior prompt makes a task harder than its tier says.
+Round 0 is every code file that uses the seed: for key-trace, the key as a whole quoted string (as in `Getenv("KEY")` or `const X = "KEY"`) or after `.env.`; for the other families, the seed as a whole word, where a cross-artifact seed also matches with its first letter capitalized the other way (a GraphQL field and its Go resolver). Comments, help text and docs never count. A seed defined more than once in code, such as the same method on two types, is rejected as ambiguous. Round 1 adds files that reference the function, method, variable, constant or type defined around each seed use; inside a Go struct or interface, that is the field or method, not the type. Round 2 does the same for every round 1 match. References are searched the way the language resolves names: Go in the same package or, for exported names, in importing files as `pkg.Name` (or `.Name` for methods); TypeScript/JavaScript in files whose import resolves to the defining module; Python in files that mention the module. A file in the same Go package that only defines a method of the same name on another type does not count. A file's hop is the round it first appears in. Tests, test utilities, mocks, fixtures, examples, stories, generated code (including protobuf, Connect and GraphQL codegen output), vendored code (including Go code copied under a folder named like a domain, such as `deps/github.com/...` or `third_party/k8s.io/...`), docs, dev tooling and non-code files are excluded. The template never ships a partial answer: if the seed is used in more than 40 files, a name is used in more than 60, a round has more than 60 files to follow or finds more than 10 definitions to follow, or the answer passes 40 files, the candidate is rejected as too broad. A candidate is VALID with 4-40 files, 2 or more top-two-level directories, and at least 40% of files at hop 1 or 2. Its tier comes from the best F1 any single search (including a plain grep for each name) achieves against the answer: hard (<= 0.5), medium (0.5-0.85), control (> 0.85). Tiers assume the searcher knows the seed, so a behavior prompt makes a task harder than its tier says.
 
 ## What the CROSS-REPO template measures
-The answer is every Go file in other repositories of the checked-out repository's organization that imports the seed package, or, for a seed with `.Name`, that imports the package and uses that name through the name the file imports it as. Repositories whose root `go.mod` declares the checked-out repository's own module are copies and left out, as are those in `exclude_repos`. Tests, mocks, fakes, fixtures, examples, generated and vendored code and docs are excluded. A candidate is VALID with 4-40 files in 2 or more other repositories. Answer paths are written `<repository>:<path>`, and EMIT records each repository's head commit, because the other repositories are not pinned. `org_grep_f1` is the best F1 of one plain organization-wide search for the seed, which an agent with GitHub code search could also run.
+The answer is every Go file in other repositories of the checked-out repository's organization that imports the seed package, or, for a seed with `.Name`, that imports the package and uses that name through the name the file imports it as. Repositories whose root `go.mod` declares the checked-out repository's own module are copies and left out, as are those in `exclude_repos`. Tests, mocks, fakes, fixtures, examples, generated and vendored code and docs are excluded; vendored code includes any file under a folder named like a domain (`github.com`, `k8s.io`) unless the path continues with its own repository's import path, because Go copies other modules there. A candidate is VALID with 4-40 files in 2 or more other repositories. Answer paths are written `<repository>:<path>`, and EMIT records each repository's head commit, because the other repositories are not pinned. `org_grep_f1` is the best F1 of one plain organization-wide search for the seed, which an agent with GitHub code search could also run.
 
 ## Output files
 Exactly five, written by the templates: `agent-tasks.json` (the only file the agent under test sees), `grader-truth.csv`, `grader-details.json`, `eval-tasks.csv`, `mcp-A.json`. The runner scripts create `mcp-B.json` themselves.
@@ -55,11 +55,11 @@ The reader may never have seen this conversation. Keep it short and plain.
 2. **Get the runner scripts**, in the folder that contains `eval/`:
    `git clone --depth 1 https://github.com/sourcegraph/eval-task-miner harness && cp harness/scripts/* . && chmod +x run.sh preflight.sh`
 3. **Clone the repo under test once:** `git clone <clone_url> base`. You need `git`, `jq`, `python3` and the `claude` CLI.
-4. **Set credentials:** `unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN` and `export SRC_ACCESS_TOKEN=<your Sourcegraph access token>`.
+4. **Set credentials:** `unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN`, `export SRC_ACCESS_TOKEN=<your Sourcegraph access token>` and `export EVAL_GH_TOKEN=<GitHub token>`, a fine-grained token with Repository access "Public repositories" and no permissions (https://github.com/settings/personal-access-tokens/new), because both arms may call the GitHub API.
 5. **Preflight:** `./preflight.sh`. The last line must be `PREFLIGHT PASSED`.
 6. **Smoke test:** `BASE=base ONLY=<first task id> TRIALS=1 OUT=results-smoke ./run.sh`, then `python3 aggregate.py results-smoke`. Expect 2 runs, `fail` = 0, and `mcp` > 0 for arm A.
 7. **Full run:** `BASE=base TRIALS=3 MAX_TURNS=40 nohup ./run.sh > run.log 2>&1 &`. Wait until `pgrep -f run.sh` prints nothing.
-8. **Report:** `python3 aggregate.py results`. See the harness README for how to read it and for a prompt that lets Claude drive steps 5-8.
+8. **Report:** `python3 aggregate.py results`. For cross-repo tasks it checks files missing from the answer key on GitHub and counts real importers as correct. See the harness README for how to read it and for a prompt that lets Claude drive steps 5-8.
 
 ## Templates
 
@@ -100,7 +100,9 @@ local partial = false
 local function skipped(p)
   local s = "/" .. p
   for _, pat in ipairs(SKIP) do if s:find(pat) then return true end end
-  return false
+  -- Go copies another module's code under a folder named like a domain (see BUILD).
+  local d = s:find("%.go$") and s:find("/[%l%d%-]+%.[%l%d%-%.]*%l/")
+  return d and s:sub(1, d - 1):match("[^/]*$") ~= "src" and not s:find("/" .. CONFIG.repo .. "/", 1, true) or false
 end
 -- Runs one search and returns the names extract() finds on matched lines, with the files each name appears in.
 local function collect(query, extract, into)
@@ -267,10 +269,14 @@ local EXCLUDE = {"_test%.go$", "/test[%w_]*/", "/[%w_]*test/", "/[%w_]*testutils
   "/[%w_]*gen/", "/docs?/"}
 local function rx(s) return (s:gsub("([%.%-%+%$%(%)%[%]%^%*%?|{}])", "\\%1")) end
 local function lp(s) return (s:gsub("%p", "%%%0")) end
-local function excluded(p)
+local function excluded(repo, p)
   local s = "/" .. p
   for _, pat in ipairs(EXCLUDE) do if s:find(pat) then return true end end
-  return false
+  -- Go copies another module's code under that module's import path, so a folder named like a domain (github.com,
+  -- k8s.io, go.etcd.io) holds a copy. Under src/ (GOPATH layouts, Kubernetes staging/src) it holds the repository's
+  -- own modules, as does a path that continues with the repository's own import path.
+  local d = s:find("/[%l%d%-]+%.[%l%d%-%.]*%l/")
+  return d ~= nil and s:sub(1, d - 1):match("[^/]*$") ~= "src" and not s:find("/" .. repo .. "/", 1, true)
 end
 -- Whether line l contains word as a whole word (frontier patterns are not available here).
 local function has_word(l, word)
@@ -326,9 +332,9 @@ local function build(c)
   -- Files in other repositories that import the package, with the name each file uses for it.
   local importers, n = {}, 0
   local bad = find(rx(pkg) .. "\\x22 file:\\.go$" .. SCOPE, function(m)
-    if skip[m.repo] or excluded(m.path) then return end
+    if skip[m.repo] or excluded(m.repo, m.path) then return end
     lines_of(m, function(l)
-      local alias = l:match('^%s*([%w_%.]*)%s*"' .. lp(pkg) .. '"')
+      local alias = (l:gsub("^%s*import%s+", "")):match('^%s*([%w_%.]*)%s*"' .. lp(pkg) .. '"')
       if alias then
         importers[m.repo .. ":" .. m.path] = {repo = m.repo, path = m.path, alias = alias ~= "" and alias or name}
       end
@@ -452,7 +458,11 @@ local function excluded(p)
   for _, list in ipairs({EXCLUDE, CONFIG.exclude}) do
     for _, pat in ipairs(list) do if s:find(pat) then return true end end
   end
-  return false
+  -- Go copies another module's code under that module's import path, so a folder named like a domain (github.com,
+  -- k8s.io, go.etcd.io) holds a copy. Under src/ (GOPATH layouts, Kubernetes staging/src) it holds the repository's
+  -- own modules, as does a path that continues with this repository's own import path.
+  local d = lang_of(p) == "go" and s:find("/[%l%d%-]+%.[%l%d%-%.]*%l/")
+  return d and s:sub(1, d - 1):match("[^/]*$") ~= "src" and not s:find("/" .. CONFIG.repo .. "/", 1, true) or false
 end
 local function size(t) local n = 0 for _ in pairs(t) do n = n + 1 end return n end
 local function is_comment(l)
@@ -887,7 +897,7 @@ for i, r in ipairs(chosen) do
   for _, t in ipairs(r.truth) do assert(not p:find(t.path, 1, true), "prompt leaks " .. t.path) end
   agent[i] = {id = r.id, repo = r.repo, clone_url = "https://" .. r.repo, sha = r.sha, prompt = p, answer_file = "answer.txt"}
   details[r.id] = {family = r.family, tier = r.tier, seed = r.seed, prompt_style = r.style, behavior = r.behavior,
-    repo_heads = r.heads, org_grep_f1 = r.metrics.org_grep_f1,
+    repo_heads = r.heads, skip_repos = r.skip_repos, org_grep_f1 = r.metrics.org_grep_f1,
     evidence = r.truth, learned = r.learned, metrics = r.metrics}
 end
 local fa = file.json("agent-tasks", agent)

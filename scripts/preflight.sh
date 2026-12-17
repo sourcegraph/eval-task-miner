@@ -8,7 +8,24 @@ for f in agent-tasks.json grader-truth.csv eval-tasks.csv mcp-A.json mcp-B.json;
   [ -f "eval/$f" ] || { echo "FAIL: eval/$f missing"; bad=1; }
 done
 [ -n "${SRC_ACCESS_TOKEN:-}" ] || { echo "FAIL: SRC_ACCESS_TOKEN is not set"; bad=1; }
-if gh auth status >/dev/null 2>&1; then echo "OK: gh is signed in"; else echo "FAIL: gh is not signed in, so neither arm can search or clone other repos. Run: gh auth login"; bad=1; fi
+# Both arms may run gh api, which can also write, so they get a token that can only read public repositories.
+# Create one at https://github.com/settings/personal-access-tokens/new: Repository access "Public repositories",
+# no permissions. Then: export EVAL_GH_TOKEN=github_pat_...
+if [ -z "${EVAL_GH_TOKEN:-}" ]; then
+  echo "FAIL: EVAL_GH_TOKEN is not set. Create a fine-grained token with Repository access \"Public repositories\" and no permissions at https://github.com/settings/personal-access-tokens/new, then export EVAL_GH_TOKEN=<token>"; bad=1
+elif ! GH_TOKEN="$EVAL_GH_TOKEN" gh search code "package main" --limit 1 >/dev/null 2>&1; then
+  echo "FAIL: EVAL_GH_TOKEN cannot search GitHub code"; bad=1
+else
+  case "$EVAL_GH_TOKEN" in
+    github_pat_*) echo "OK: EVAL_GH_TOKEN can search GitHub (fine-grained token: give it no permissions so it can only read)" ;;
+    ghp_*) scopes=$(GH_TOKEN="$EVAL_GH_TOKEN" gh api -i user 2>/dev/null | tr -d '\r' | awk -F': ' 'tolower($1)=="x-oauth-scopes"{print $2}')
+       if [ -n "$scopes" ]; then echo "FAIL: EVAL_GH_TOKEN has scopes ($scopes), so agents could write to GitHub. Use a fine-grained token with no permissions"; bad=1
+       else echo "OK: EVAL_GH_TOKEN can search GitHub and has no scopes"; fi ;;
+    # gh login (gho_) and GitHub App (ghu_) tokens can write, and their permissions cannot be checked here.
+    *) echo "FAIL: EVAL_GH_TOKEN is not a fine-grained personal access token (github_pat_...), so agents could write to GitHub"; bad=1 ;;
+  esac
+fi
+gh auth status >/dev/null 2>&1 || echo "WARN: gh is not signed in, so aggregate.py cannot check extra files on GitHub. Run: gh auth login"
 [ -z "${ANTHROPIC_API_KEY:-}" ] || echo "WARN: ANTHROPIC_API_KEY is set. On a 401, run: unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN"
 hi=$(claude -p "say hi" --output-format json < /dev/null)
 if echo "$hi" | jq -e '.is_error == false' >/dev/null; then
