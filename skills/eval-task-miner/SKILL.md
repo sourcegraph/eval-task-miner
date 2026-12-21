@@ -867,6 +867,9 @@ local function xprompt(r)
     "Count only source files: no tests, test helpers, fakes or mocks, no generated code (such as *.pb.go or " ..
     "*.connect.go), no vendored code and no documentation. For other repositories, use their default branch." ..
     (#skip > 0 and (" Ignore " .. table.concat(skip, ", ") .. ", which only hold copies of other code.") or "") ..
+    -- The answer key and aggregate.py leave out every repository whose go.mod declares this module, including ones
+    -- Sourcegraph does not index, so the agent needs the rule, not only the list above.
+    " Also ignore any repository whose root go.mod declares the module " .. r.repo .. ", because it is a copy of this one." ..
     "\n\nWrite your final answer to `answer.txt` in the repository root, one file per line as " ..
     "`<repository>:<path>`, for example `" .. org .. "/some-repo:cmd/server/main.go`. No other text. " ..
     "Include every file that qualifies."
