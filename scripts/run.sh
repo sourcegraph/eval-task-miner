@@ -14,7 +14,7 @@ jq '.mcpServers |= map_values(. + {alwaysLoad: true})' eval/mcp-A.json > "$ROOT/
 # Both arms may search GitHub and clone other repositories, as a developer without Sourcegraph would, so arm A is
 # arm B plus Sourcegraph. Agents search with gh search or gh api (the API behind it, also used to read single files);
 # allowing only one of them made arm B's result depend on which command the model typed. gh api can also write, so
-# the agents get EVAL_GH_TOKEN, which can only read public repositories, instead of your own gh login.
+# the agents get EVAL_GH_TOKEN, which can only read the repositories under test, instead of your own gh login.
 search=("Bash(gh search *)" "Bash(gh api *)" "Bash(gh repo clone *)" "Bash(git clone *)")
 gh=(GH_TOKEN="$EVAL_GH_TOKEN")
 jq -c --arg only "$ONLY" '.[] | select($only=="" or .id==$only)' eval/agent-tasks.json | while read -r t; do
