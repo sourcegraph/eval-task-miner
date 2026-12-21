@@ -25,7 +25,7 @@ Repos or search context, N, optional exclude paths, taken from the request. If n
 5. BUILD: run the BUILD template with up to 2 candidates per call for lists A-C. Alternate families A, B, C, top of each list first, and skip a family whose list is empty. Each candidate needs a unique `id` (`<family>-<repo-short>-<NNN>`, lowercase `[a-z0-9-]`), its `family` (`key-trace`, `wrapper-chain` or `cross-artifact`), the `seed` exactly as listed, and a `subject` that names it, such as "the environment variable `SRC_LOG_LEVEL`", "the function `ResolveRepoRevision`" or "the GraphQL field `viewerCanAdminister`". The template returns one line per candidate with VALID or invalid, its tier, metrics and the path of its `_tmp_task-<id>` file, and for VALID candidates the lines where the seed is used ("starts at") and the names it is used through. Keep every returned path.
 6. Repeat CROSS-REPO and BUILD until N candidates are VALID at hard or medium tier, or 20 candidates are built, or 16 evaluator calls are used. Most candidates are rejected quickly (too broad, ambiguous, or too few files); that is expected, so keep going down the lists. If one family keeps failing in a repo, favor the others. A candidate reported as "not built" or "ran out of time" goes into the next call.
 7. BEHAVIOR: for each VALID hard or medium candidate from BUILD (not CROSS-REPO), write one noun phrase that describes its subject by what the code does, without naming it. Work from the "starts at" lines; read one of those files with `read_file` only if they are not enough. Start with the kind of thing, as the subject does: "the environment variable that ...", "the function that ...", "the GraphQL field that ...". The phrase must point to exactly one thing in the repo, and must not contain backticks, the seed, most of the seed's words (for `SRC_LOG_LEVEL`, not both "log" and "level"), a name from "used through", or a file path. Example for `GOOGLE_CLOUD_PROJECT`: "the environment variable that tells managed services which cloud account their telemetry and storage belong to".
-8. EMIT: run the EMIT template with N, the number of candidates screened (entries considered from the discovery lists), every `_tmp_task` path from the CROSS-REPO and BUILD calls (valid or not), and `behavior` mapping each id from step 7 to its phrase. Leave `tiers = "hard"` unless the user asked for medium tasks with named prompts. EMIT picks the best N qualifying tasks (lowest grep F1 first, one per seed), writes the task prompts, runs the leak checks and writes the four final files. If it reports that a behavior phrase leaks, rewrite that phrase and run EMIT again.
+8. EMIT: run the EMIT template with N, the number of candidates screened (entries considered from the discovery lists), every `_tmp_task` path from the CROSS-REPO and BUILD calls (valid or not), and `behavior` mapping each id from step 7 to its phrase. Leave `tiers = "hard"` unless the user asked for medium tasks with named prompts. EMIT picks the best N qualifying tasks (lowest grep F1 first, then lowest organization grep F1, one per seed), writes the task prompts, runs the leak checks and writes the four final files. If it reports that a behavior phrase leaks, rewrite that phrase and run EMIT again.
 
 ## Stopping rules
 - Do not stop below N while discovered candidates remain unbuilt and budget remains.
@@ -46,16 +46,17 @@ The reader may never have seen this conversation. Keep it short and plain.
 
 ### Part 1. Result summary
 - Paste the table EMIT returned, starting with "Delivered N of requested."
+- If you say why a valid task was not picked, give EMIT's rule (lowest grep F1, then lowest org_grep_f1, deepest share, most directories, one per seed) and the numbers it used. Do not give other reasons.
 - Candidates screened, built, valid, and the main reasons for invalid ones. Say which families and tiers are missing (for example "no hard task").
-- Caveats: truth sets are search-derived, not compiler-verified; tiers measure single-grep difficulty with the seed known, so behavior prompts are harder than their tier says.
+- Caveats: truth sets are search-derived, not compiler-verified; tiers measure single-grep difficulty with the seed known, so behavior prompts are harder than their tier says; cross-repo tasks are hard tier because the answer is outside the checkout, but one organization-wide search finds as much as their org_grep_f1 says, so arm B needs a GitHub token that can read every repository under test.
 - Links to the five files. Never print truth paths or file contents.
 
 ### Part 2. Do this next (print this numbered list, filled in with real task ids and clone URLs)
 1. **Download the five files** from the links above into a folder named `eval/`. Do not put `eval/` inside a repo checkout.
 2. **Get the runner scripts**, in the folder that contains `eval/`:
    `git clone --depth 1 https://github.com/sourcegraph/eval-task-miner harness && cp harness/scripts/* . && chmod +x run.sh preflight.sh`
-3. **Clone the repo under test once:** `git clone <clone_url> base`. You need `git`, `jq`, `python3` and the `claude` CLI.
-4. **Set credentials:** `unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN`, `export SRC_ACCESS_TOKEN=<your Sourcegraph access token>` and `export EVAL_GH_TOKEN=<GitHub token>`, a fine-grained token with Repository access "Public repositories" and no permissions (https://github.com/settings/personal-access-tokens/new), because both arms may call the GitHub API.
+3. **Clone the repo under test once:** `git clone --filter=blob:none <clone_url> base`, or set `BASE` to a clone you already have that contains the pinned commit. You need `git`, `jq`, `python3` and the `claude` CLI.
+4. **Set credentials:** `unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN`, `export SRC_ACCESS_TOKEN=<your Sourcegraph access token>` and `export EVAL_GH_TOKEN=<GitHub token>`, a fine-grained token (https://github.com/settings/personal-access-tokens/new) with Resource owner the organization, Repository access "All repositories" and only "Contents: Read-only". Both arms may call the GitHub API, and arm B finds answer files only through GitHub, so the token must read every repository under test, private ones included.
 5. **Preflight:** `./preflight.sh`. The last line must be `PREFLIGHT PASSED`.
 6. **Smoke test:** `BASE=base ONLY=<first task id> TRIALS=1 OUT=results-smoke ./run.sh`, then `python3 aggregate.py results-smoke`. Expect 2 runs, `fail` = 0, and `mcp` > 0 for arm A.
 7. **Full run:** `BASE=base TRIALS=3 MAX_TURNS=40 nohup ./run.sh > run.log 2>&1 &`. Wait until `pgrep -f run.sh` prints nothing.
@@ -833,6 +834,9 @@ end
 table.sort(valid, function(a, b)
   local x, y = a.metrics, b.metrics
   if x.best_grep_f1 ~= y.best_grep_f1 then return x.best_grep_f1 < y.best_grep_f1 end
+  -- Cross-repo tasks all have best_grep_f1 0, so prefer the ones one organization-wide search solves least well.
+  local xo, yo = x.org_grep_f1 or 0, y.org_grep_f1 or 0
+  if xo ~= yo then return xo < yo end
   if x.deep_share ~= y.deep_share then return x.deep_share > y.deep_share end
   if x.directories ~= y.directories then return x.directories > y.directories end
   return a.id < b.id
